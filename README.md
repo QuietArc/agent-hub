@@ -205,4 +205,6 @@ node scripts/build.cjs
 
 ---
 
+仍有问题请[提交 Issue](https://github.com/QuietArc/agent-hub/issues)，附上 Windows / Node.js / 目标客户端版本、问题现象与脱敏日志。请勿上传 `servers.json`、`.env`、客户端配置文件、原始会话日志、`.awo-history` 备份或任何 API Key / Token；敏感信息处理见 [SECURITY.md](SECURITY.md)。
+
 [MIT License](LICENSE)

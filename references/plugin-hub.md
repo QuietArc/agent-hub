@@ -42,6 +42,22 @@
      - **Claude Code（`~/.claude.json`）**：转为 Claude 原生 `${VAR}` 引用语法。
      - **DeepSeek Harness（`~/.dsh/profiles/desktop/cordis.patch.yml`）**：通过注释托管区块注入 `- insert:` 的 `@deepseek-ai/dsh-mcp-client` 实例（自动适配 `stdio` 与 `streamable-http`），绝不破坏 `dsh-purge`、`dsh-xdpool`、`llm-pi-ai` 等原有配置。
      - **Antigravity / Cursor（JSON）**：从当前系统环境变量展开写入（若环境变量未设置则保留 `${env:VAR}` 占位符，并在 `--doctor` 中给出缺失提醒）。
+   - **Windows 设置环境变量与最小示例**（仅在使用带密钥的 MCP 时需要；默认空 `servers.json` 无需配置）：
+     ```json
+     {
+       "mcpServers": {
+         "demo-api": {
+           "command": "node",
+           "args": ["<HUB_ROOT>/Plugin/mcp/demo-server.mjs"],
+           "env": { "MY_API_KEY": "${env:MY_API_KEY}" }
+         }
+       }
+     }
+     ```
+     在 PowerShell 中写入用户级环境变量（设置后需重开终端和 AI 客户端生效），或在系统搜索「编辑账户的环境变量」新建用户变量：
+     ```powershell
+     [Environment]::SetEnvironmentVariable('MY_API_KEY', '<你的密钥>', 'User')
+     ```
 
 ---
 
