@@ -1,0 +1,54 @@
+{
+  "_comment": "agent-hub v3.5 全局配置：通过 enabledAgents 指定参与统一项目、跨端识别、7天删除归档与插件管理的 Agent 名单",
+  "version": "3.5.0",
+  "enabledAgents": [
+    "antigravity",
+    "codex",
+    "claude",
+    "deepseekharness"
+  ],
+  "projectDeletePolicy": "any-agent-archive",
+  "projectDeleteConfirmSeconds": 60,
+  "deletedRetentionDays": 7,
+  "reservedDirs": [
+    "_tools",
+    "_archive",
+    "_storage",
+    "archive"
+  ],
+  "agentBuckets": {
+    "antigravity": "Antigravity",
+    "codex": "Codex",
+    "claude": "Claude Code",
+    "deepseekharness": "DeepSeek Harness",
+    "cursor": "Cursor",
+    "workbuddy": "Workbuddy AI"
+  },
+  "agents": {
+    "antigravity": {
+      "displayName": "Antigravity",
+      "bucketDirName": "Antigravity",
+      "sessionsRootRelToHome": ".gemini/antigravity/brain",
+      "summaryDbRelToHome": ".gemini/antigravity/conversation_summaries.db",
+      "projectsDirRelToHome": ".gemini/config/projects"
+    },
+    "codex": {
+      "displayName": "Codex",
+      "bucketDirName": "Codex",
+      "sessionsRootRelToHome": ".codex/sessions",
+      "codexHomeRelToHome": ".codex"
+    },
+    "claude": {
+      "displayName": "Claude Code",
+      "bucketDirName": "Claude Code",
+      "sessionsRootRelToHome": ".claude/projects",
+      "claudeJsonRelToHome": ".claude.json"
+    },
+    "deepseekharness": {
+      "displayName": "DeepSeek Harness",
+      "bucketDirName": "DeepSeek Harness",
+      "sessionsRootRelToHome": ".dsh/sessions",
+      "dshHomeRelToHome": ".dsh"
+    }
+  }
+}

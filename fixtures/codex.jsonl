@@ -1,0 +1,3 @@
+{"timestamp":"2026-12-01T08:10:00.000Z","ordinal":0,"type":"session_meta","payload":{"session_id":"00000000-0000-4000-8000-000000000002","id":"00000000-0000-4000-8000-000000000002","timestamp":"2026-12-01T08:10:00.000Z","cwd":"/workspace/demo-project","runtime_workspace_roots":["/workspace/demo-project"]}}
+{"timestamp":"2026-12-01T08:10:01.000Z","ordinal":1,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"input_text","text":"请检查构建脚本的参数解析逻辑"}]}}}
+{"timestamp":"2026-12-01T08:10:06.000Z","ordinal":2,"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","content":[{"type":"output_text","text":"参数解析逻辑检查完毕，未发现越界访问。"}]}}}

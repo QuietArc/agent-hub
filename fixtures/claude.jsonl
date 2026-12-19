@@ -1,0 +1,3 @@
+{"type":"summary","summary":"构建流程排查示例","leafUuid":"00000000-0000-4000-8000-000000000003"}
+{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"/workspace/claude-demo","sessionId":"00000000-0000-4000-8000-000000000003","type":"user","message":{"role":"user","content":"为什么单元测试在空输入时会失败？"},"timestamp":"2026-12-01T08:20:00.000Z"}
+{"parentUuid":"00000000-0000-4000-8000-000000000003","isSidechain":false,"cwd":"/workspace/claude-demo","sessionId":"00000000-0000-4000-8000-000000000003","type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"因为入口函数缺少对空数组的提前返回判断。"}]},"timestamp":"2026-12-01T08:20:04.000Z"}

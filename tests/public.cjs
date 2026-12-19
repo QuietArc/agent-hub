@@ -1,0 +1,33 @@
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const {spawnSync} = require('node:child_process');
+const tmp = fs.mkdtempSync(path.join(process.env.AWO_TEST_TEMP || require('node:os').tmpdir(),'hub-'));
+const home=path.join(tmp,'home');
+const env={...process.env,USERPROFILE:home,HOME:home,AWO_TEST_HOME:home,CODEX_HOME:path.join(home,'.codex'),DSH_HOME:path.join(home,'.dsh')};
+for(const key of ['AWO_PROJECT_ROOT','AWO_BASE_DIR','AI_AGENT_PLUGIN_ROOT','AWO_CONFIG_FILE']) delete env[key];
+function run(script,args=[],fail=false){
+  const result=spawnSync(process.execPath,[script,...args],{cwd:tmp,env,encoding:'utf8'});
+  if(fail) assert.match(result.stderr,/目标已存在/);
+  else assert.equal(result.status,0,result.stderr+result.stdout);
+}
+const setup=path.resolve(__dirname,'../scripts/setup.cjs');
+const hub=path.join(tmp,'测试 目录');
+run(setup,[hub]);
+run(setup,[hub],true);
+run(setup);
+assert(fs.existsSync(path.join(home,'AgentHub','Project','_tools','awo.cjs')));
+const tool=name=>path.join(hub,'Project','_tools',name+'.cjs');
+run(tool('sync-session'),['--self-test']);
+run(path.join(hub,'Plugin','_tools','sync-plugins.cjs'),['--target','codex','--dry-run']);
+const src=path.join(tmp,'input'),out=path.join(tmp,'copy');
+fs.mkdirSync(src);
+const project=path.join(hub,'Project'),plugin=path.join(hub,'Plugin');
+fs.writeFileSync(path.join(src,'demo.txt'),[project,JSON.stringify(plugin),require('node:url').pathToFileURL(project).href,home].join('\n'));
+run(tool('export-project'),['--source',src,'--dest',out]);
+const result=fs.readFileSync(path.join(out,'demo.txt'),'utf8');
+assert.equal(result.match(/<PROJECT_ROOT>/g)?.length,2);
+assert(result.includes('<PLUGIN_ROOT>') && result.includes('<USER_HOME>'));
+assert(!result.includes(path.basename(tmp)));
+console.log('通过：默认与自定义安装、拒绝覆盖、会话自检、插件预览和路径脱敏');
