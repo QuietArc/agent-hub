@@ -109,7 +109,11 @@
 
 ## 项目适配器
 
-   - **跨端自动识别**：`sync-projects.cjs`（在每次 Hook 时自动联动触发）将 `<HUB_ROOT>\Project\<项目名>` 双向自动注册进所有已安装指定 Agent 的项目侧栏（Antigravity `config/projects/*.json`、Codex SQLite + global-state、Claude `~/.claude.json`、DeepSeek Harness `storages/workspace.json`）。客户端占用或配置不全时，用 --status 核对各端记录。
+- **跨端自动识别**：`sync-projects.cjs`（在每次 Hook 时自动联动触发）将 `<HUB_ROOT>\Project\<项目名>` 双向自动注册进所有已安装指定 Agent 的项目注册表（Antigravity `config/projects/*.json`、Codex SQLite + global-state、Claude `~/.claude.json`、DeepSeek Harness `storages/workspace.json`）。客户端占用或配置不全时，用 `--status` 核对各端记录。
+- **各端侧栏常驻显示差异（实测边界）**：
+  - **支持侧栏常驻列出全部已注册项目（含未开过会话的空项目）**：**DeepSeek Harness**、**Codex**（侧栏项目同步以这两端为准；Codex 更新后需重启刷新）。
+  - **侧栏仅展示本端已有会话的项目/会话**：**Antigravity**（未在本端聊过的项目需通过新建/切换项目进入）、**Claude 桌面端（Code 模式）**（首次进新项目需手动选择本地文件夹，随后由 `Stop` Hook 自动归档进同一共享目录）。
+  - 四端底层项目注册表与磁盘共享目录始终保持一致，各端聊天侧栏仅显示本端自己的对话气泡，不互相导入聊天 UI 记录。
 
 ## 交接变化检测
 

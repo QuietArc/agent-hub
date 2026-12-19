@@ -5,7 +5,7 @@
 | Agent | 全局 Rule 路径 | 生命周期 Hook 配置 | 原始会话日志 / 轨迹常见位置 | 备注 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Antigravity 2.0 / CLI** | `~/.gemini/config/rules/*.md`（头部加 `trigger: always_on`） | `~/.gemini/config/hooks.json`（`Stop` 事件为 Flat 数组，stdout 返回 `{}`） | `~/.gemini/antigravity/brain/<uuid>/.system_generated/logs/transcript.jsonl` 与 `transcript_full.jsonl` | Hook stdin 提供 `conversationId`、`workspacePaths`、`transcriptPath`、`artifactDirectoryPath` |
-| **Claude Code** | `~/.claude/CLAUDE.md` | `~/.claude/settings.json` 中的 `hooks.Stop`（命令型 hook） | `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl` | 项目注册表位于 `~/.claude.json` 的 `projects` 字段；支持 `sync-plugins.cjs --target claude` |
+| **Claude Code / Desktop（Code 模式）** | `~/.claude/CLAUDE.md` | `~/.claude/settings.json` 中的 `hooks.SessionStart` / `hooks.Stop`（命令型 hook，保留原有 `env`） | `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl` | 项目注册表位于 `~/.claude.json` 的 `projects` 字段；支持 `sync-plugins.cjs --target claude`；Windows 桌面端 Code 模式共用 `~/.claude/` |
 | **Codex (OpenAI 26.12+)** | `~/.codex/AGENTS.md` | `~/.codex/hooks.json`（原生支持 `SessionStart` / `Stop`，不要覆盖 `config.toml` 的 `notify`） | `state_5.sqlite` (`threads.rollout_path`) 及 `~/.codex/sessions/`（JSONL） | 项目列表同步写入 `state_5.sqlite` 与 `.codex-global-state.*`；首次改 `hooks.json` 后需在 Codex 内信任一次 |
 | **DeepSeek Harness** | `~/.dsh/AGENTS.md` | 无外部 Stop Hook 时由其他端 Hook 联动或执行 `sync-session.cjs --agent deepseekharness --all` | `~/.dsh/sessions/**/session.v4.jsonl.zstd`（Node v24 内置多帧 zstd 直解） | 项目列表同步写入 `~/.dsh/storages/workspace.json`；Skills 联接至 `~/.dsh/skills`，MCP 注入 `profiles/desktop/cordis.patch.yml` 托管区块 |
 | **Cursor** | 用户设置 Rules / 项目 `.cursor/rules/*.mdc` | 新版支持 `.cursor/hooks.json`（若版本不支持则降级为 CLI 同步） | `%APPDATA%\Cursor\User\workspaceStorage\`（SQLite） | `sync-plugins.cjs --target cursor` 支持 Skill 联接与 `mcp.json` 同步；SQLite 读取需先复制只读副本 |
@@ -61,7 +61,7 @@
    - Antigravity 2.0（`~/.gemini/antigravity/` 与 `~/.gemini/config/`）与 Google Gemini CLI（`~/.gemini/GEMINI.md`、`~/.gemini/settings.json`）共用顶层 `~/.gemini` 目录，但两者的技能清单、MCP 配置与 Hook 格式完全不同。
    - 若同时安装 Gemini CLI，仅维护 `~/.gemini/GEMINI.md` 全局规则即可，**切勿**把 Gemini CLI 的配置写入 `~/.gemini/config/`，也不要让两套工具同时改写同一份 MCP/Skill 清单文件。
 
-### 2. Claude Code（`~/.claude/settings.json` 片段）
+### 2. Claude Code / Desktop（`~/.claude/settings.json` 片段）
 ```json
 {
   "hooks": {
@@ -70,7 +70,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"<HUB_ROOT>\\Plugin\\_tools\\sync-plugins.cjs\" --target claude --hook"
+            "command": "node \"<HUB_ROOT>\\Plugin\\_tools\\sync-plugins.cjs\" --target claude --hook",
+            "timeout": 15
           }
         ]
       }
@@ -80,7 +81,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"<HUB_ROOT>\\Project\\_tools\\sync-session.cjs\" --agent claude"
+            "command": "node \"<HUB_ROOT>\\Project\\_tools\\sync-session.cjs\" --agent claude",
+            "timeout": 15
           }
         ]
       }
@@ -88,6 +90,18 @@
   }
 }
 ```
+
+#### Claude Desktop（Windows MSIX 版 · Code 模式）实战注意事项
+1. **Code 模式 vs 常规 Chat 模式**：
+   - Windows MSIX 版 Claude 桌面端（数据目录位于 `%LOCALAPPDATA%\Packages\AnthropicPBC.Claude_*\LocalCache\Roaming\Claude\`）内置的 **Code 模式**直接复用 `~/.claude/`（`CLAUDE.md`、`settings.json`、`skills/`、`plugins/`）与 `~/.claude.json`（`projects`、`mcpServers`），完整支持 `agent-hub` 的公共 Skill、Plugin、MCP、全局规则与 `SessionStart` / `Stop` Hooks。
+   - 常规 **Chat 模式**配置在 `LocalCache\Roaming\Claude\claude_desktop_config.json`，不支持本地 Skill（仅支持 MCP）；除非用户明确要求，默认只配置 Code 模式、不改动 `claude_desktop_config.json`。
+   - 更新 `~/.claude/settings.json` 追加 Hooks 时，务必保留用户原有的 `env`（如 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`）等字段。
+2. **`/` 菜单出现无前缀与 `anthropic-skills:` 双份技能属客户端机制**：
+   - Claude 桌面端启动时会自动扫描 `~/.claude/skills/`，将发现的本地技能拷贝缓存到内置 `anthropic-skills` 插件目录（`local-agent-mode-sessions\skills-plugin\<org>\<account>\skills\`，`manifest.json` 标记为 `skill_local_ext_*`），而 Code 模式又同时加载用户目录与该内置缓存，因此 `/` 菜单会同时出现 `agent-hub` 与 `anthropic-skills:agent-hub`。
+   - 当前桌面端 UI 无关闭该自动镜像的开关，手动改缓存 `manifest.json` 重启后也会被客户端覆盖还原。两者不冲突，日常优先选**无前缀项**（直连真源），**切勿删除 `~/.claude/skills/`**。
+3. **左侧栏项目显示规则**：
+   - 桌面端左侧顶部的「项目」为云端 Chat 项目，不是本地共享目录；Code 模式左侧仅展示**已开始的本地会话**，不会把 `~/.claude.json` 中已预注册但未开过会话的空文件夹常驻列在左侧。
+   - 首次在 Code 模式进入某共享项目时，新建会话并手动选择 `<HUB_ROOT>\Project\<项目名>` 即可免信任弹窗直接协作，对话结束后由 `Stop` Hook 自动归档至该共享项目目录。
 
 ### 3. Codex（`~/.codex/hooks.json`，Windows 推荐同时写 `command` 与 `commandWindows`）
 ```json
