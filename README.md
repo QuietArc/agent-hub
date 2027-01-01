@@ -9,7 +9,7 @@
 
 **让同一台 Windows 电脑上的多个 AI 客户端共用项目、自动接力，并单源分发 Skill、MCP 与插件。**
 
-<p><code>v3.5.0</code> · <code>Agent Skills</code> · <code>Windows</code> · <code>Node.js 24</code> · <code>Zero-Deps</code></p>
+<p><code>v3.5.5</code> · <code>Agent Skills</code> · <code>Windows</code> · <code>Node.js 24</code> · <code>Zero-Deps</code></p>
 
 <p>
   <a href="#使用示例对话即触发">使用示例</a> ·
@@ -180,6 +180,8 @@ node tests/public.cjs
 node tests/regression.cjs
 node tests/safety.cjs
 node tests/automation.cjs
+node tests/project-lifecycle.cjs
+node tests/protections.cjs
 node scripts/build.cjs
 ```
 

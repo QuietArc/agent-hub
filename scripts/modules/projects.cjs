@@ -11,7 +11,7 @@
  *      - 通过 _tools\project-registry.json 记录每个共享项目在各指定 Agent 中的上次已注册状态
  *      - 若某共享项目此前已在 Agent X 完成注册，而本次检测到用户已在 Agent X 中将该“项目”删除：
  *        ① 同端间隔至少 60 秒再次确认后将 <HUB_ROOT>\Project\<项目名> 整目录移入 <HUB_ROOT>\Project\_archive\deleted-projects\<时间戳>_<项目名>（写入 .deleted-project-meta.json）
- *        ② 同步从其余所有指定 Agent 的项目侧栏中移除该项目条目，保持多端视图 100% 一致
+ *        ② 同步从其余所有指定 Agent 的项目侧栏中移除该项目条目，未完成项留待后续同步重试
  *      - _archive\deleted-projects\ 中超过 7 天（deletedRetentionDays）的项目自动彻底物理删除释放磁盘空间
  *   4. 进程锁安全：Codex 主界面或 DeepSeek Harness 正在运行时，若需改写其底层库但遇到 BUSY/进程占用，自动记入待同步队列并在客户端空闲/下次 Hook 时补齐，绝不损坏数据库。
  *
@@ -24,10 +24,10 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { ensureDir, isSymlinkOrJunction, sleepSync, writeJsonAtomic, normalizeWinPath, withFileLock: lock } = require('../core/common.cjs');
+const { readAgentConfig, retentionDays, fileIdentity, ensureDir, isSymlinkOrJunction, sleepSync, writeJsonAtomic, normalizeWinPath, withFileLock: lock } = require('../core/common.cjs');
 
 const events=require('../core/events.cjs');
-const SCRIPT_VERSION = '3.5.0';
+const SCRIPT_VERSION = '3.5.5';
 
 
 function readStateJsonStrict(filePath, fallback = {}) {
@@ -67,7 +67,7 @@ function readStateJsonStrict(filePath, fallback = {}) {
   }
 }
 
-function withFileLock(lockPath, fn, maxWaitMs = 1800) {
+function withFileLock(lockPath, fn, maxWaitMs = 6000) {
   return lock(lockPath, fn, { lockMaxWaitMs: maxWaitMs, jitter: 20 });
 }
 function loadProjectSyncConfig() {
@@ -80,23 +80,14 @@ function loadProjectSyncConfig() {
     path.join(__dirname, 'awo-config.json'),
   ].filter(Boolean);
 
-  let raw = {};
-  for (const c of candidates) {
-    try {
-      if (fs.existsSync(c)) {
-        raw = JSON.parse(fs.readFileSync(c, 'utf8').replace(/^\uFEFF/, ''));
-        break;
-      }
-    } catch (_) {}
-  }
+  const raw = readAgentConfig(candidates);
+  if (raw.invalidConfig) throw Error('项目配置异常，保留原数据');
 
   const projectRoot = envRoot || raw.projectRoot || path.join((path.basename(__dirname) === '_tools' ? path.resolve(__dirname, '../..') : path.join(require('node:os').homedir(), 'AgentHub')), 'Project');
   const enabledAgents = Array.isArray(raw.enabledAgents)
     ? raw.enabledAgents.map((s) => String(s).toLowerCase())
     : ['antigravity', 'codex', 'claude', 'deepseekharness'];
-  const deletedRetentionDays = Number(
-    process.env.AWO_DELETED_RETENTION_DAYS || raw.deletedRetentionDays || 7
-  );
+  const deletedRetentionDays = retentionDays(raw);
   const projectDeletePolicy = raw.projectDeletePolicy || 'any-agent-archive';
   const reservedDirs = new Set([
     '_tools',
@@ -215,10 +206,20 @@ function readArchive(cfg, name) {
   return {src, dest, meta};
 }
 
+// 只在项目退役或恢复时记录边界，供旧窗口与会话复核识别同名新项目。
+function markProject(registry, name, action) {
+  const key = name.toLowerCase();
+  registry.lifecycle = Object.assign(Object.create(null),registry.lifecycle);
+  registry.lifecycle[key] = {action,at:Date.now(),token:require('node:crypto').randomUUID()};
+}
+
 function restoreProject(cfg, name, apply) {
-  const {src, dest} = readArchive(cfg, name);
+  const {src, dest, meta} = readArchive(cfg, name);
   if (fs.lstatSync(dest, {throwIfNoEntry:false})) throw Error('原路径已占用，拒绝覆盖');
   if (apply) {
+    const registry = readStateJsonStrict(cfg.registryFile,{projects:{}});
+    markProject(registry,meta.projectName,'restored');
+    writeJsonAtomic(cfg.registryFile,registry);
     fs.renameSync(src, dest);
     try { fs.unlinkSync(path.join(dest, '.deleted-project-meta.json')); }
     catch (e) { fs.renameSync(dest, src); throw e; }
@@ -245,7 +246,8 @@ function purgeExpiredDeletedProjects(cfg) {
     const start = Date.parse(meta.deletedDetectedAt);
     const end = Date.parse(meta.purgeAfter);
     const stamp = e.name.slice(0,24).replace(/T(\d\d)-(\d\d)-(\d\d)-/, 'T$1:$2:$3.');
-    if (!(Date.parse(stamp) <= start && now - Date.parse(stamp) >= maxAgeMs)) continue;
+    const parsedStamp = Date.parse(stamp);
+    if (!(Number.isFinite(parsedStamp) && Number.isFinite(start) && Math.abs(start - parsedStamp) < 60000 && now - parsedStamp >= maxAgeMs)) continue;
     if (Number.isFinite(start) && end > start && now >= end && now - start >= maxAgeMs) {
       fs.rmSync(full, { recursive: true, force: true });
       events.record(cfg.toolsDir,'purge-project',null,e.name);
@@ -258,16 +260,22 @@ function purgeExpiredDeletedProjects(cfg) {
 
 function archiveEntireSharedProject(cfg, projName, projPath, deletedByAgent) {
   checkArchiveRoot(cfg);
+  if (!validProject(cfg,projName) || !fs.lstatSync(projPath).isDirectory()) throw Error('项目路径异常');
   if (fs.lstatSync(path.join(projPath, '.deleted-project-meta.json'), {throwIfNoEntry:false}))
     throw Error('项目内已有归档标记，停止归档');
   ensureDir(cfg.deletedProjectsDir);
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const stamp = nowIso.replace(/[:.]/g, '-');
   let dest = path.join(cfg.deletedProjectsDir, `${stamp}_${projName}`);
   let seq = 1;
   while (fs.existsSync(dest)) {
     dest = path.join(cfg.deletedProjectsDir, `${stamp}_${seq++}_${projName}`);
   }
 
+  const purgeAfter = new Date(
+    nowMs + cfg.deletedRetentionDays * 24 * 60 * 60 * 1000
+  ).toISOString();
   try {
     fs.renameSync(projPath, dest);
   } catch (err) {
@@ -279,10 +287,6 @@ function archiveEntireSharedProject(cfg, projName, projPath, deletedByAgent) {
     throw err;
   }
 
-  const nowIso = new Date().toISOString();
-  const purgeAfter = new Date(
-    Date.now() + cfg.deletedRetentionDays * 24 * 60 * 60 * 1000
-  ).toISOString();
   try {
     writeJsonAtomic(
       path.join(dest, '.deleted-project-meta.json'),
@@ -309,28 +313,137 @@ function archiveEntireSharedProject(cfg, projName, projPath, deletedByAgent) {
   return { projectName: projName, deletedByAgent, archivedTo: dest, purgeAfter };
 }
 
+
+const {retireLinks} = require('../core/retirelinks.cjs');
+
+function archivedLinks(cfg, apply, only) {
+  checkArchiveRoot(cfg);
+  const result = {links:[], errors:[]};
+  if (!fs.existsSync(cfg.deletedProjectsDir)) return result;
+  for (const name of only ? [only] : fs.readdirSync(cfg.deletedProjectsDir)) {
+    let archive;
+    try { archive = readArchive(cfg, name); }
+    catch (e) { if (only) throw e; continue; }
+    const report = retireLinks(cfg, archive, apply, logInfo);
+    result.links.push(...report.links);
+    result.errors.push(...report.errors);
+  }
+  return result;
+}
+
+function removalStatus(registry) {
+  return Object.entries(registry.projects)
+    .filter(([,v]) => v.removing?.length)
+    .map(([name,v]) => ({name,agents:v.removing}));
+}
+
+function validProject(cfg, name) {
+  return typeof name === 'string' && name && !/^[.]|[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(name) &&
+    !cfg.bucketLower.has(name.toLowerCase()) && !cfg.reservedLower.has(name.toLowerCase());
+}
+
+// 先保存逐端任务，再操作客户端。归档后意外中断时，原有项目记录也可用于下轮补偿。
+function queueRemoval(cfg, registry, name, adapters, source) {
+  const entry = registry.projects[name];
+  if (!entry.removing) {
+    markProject(registry,name,'removed');
+    const agents = new Set([...Object.keys(entry.registeredIn || {}), ...Object.keys(entry.offline || {}), ...adapters.map(a=>a.key)]);
+    entry.removing = [...agents].filter(k => k !== source && cfg.enabledAgents.includes(k) && Object.hasOwn(ADAPTERS,k));
+    entry.pending = {};
+    writeJsonAtomic(cfg.registryFile, registry);
+  }
+}
+
+function retryRemoval(cfg, registry, name, adapters, actions) {
+  const entry = registry.projects[name];
+  if (!validProject(cfg,name) || !Array.isArray(entry.removing)) return;
+  const target = path.join(cfg.projectRoot,name);
+  if (entry.path !== target) return;
+  const key = normalizeWinPath(target).toLowerCase();
+  for (const ad of adapters) {
+    if (!entry.removing.includes(ad.key)) continue;
+    try {
+      if (fs.lstatSync(target,{throwIfNoEntry:false})) return;
+      const before = ad.readProjects(cfg, true);
+      if (!before.reliable) continue;
+      if (before.projectsByPath.has(key)) {
+        if (fs.lstatSync(target,{throwIfNoEntry:false})) return;
+        if (!ad.unregisterProject(cfg,target)) continue;
+        const after = ad.readProjects(cfg, true);
+        if (!after.reliable || after.projectsByPath.has(key)) continue;
+        actions.push({project:name,agent:ad.key});
+      }
+      entry.removing = entry.removing.filter(k => k !== ad.key);
+    } catch (err) {
+      logInfo(cfg, '项目入口移除留待重试 ' + ad.key + ' / ' + name + ' ' + err.message);
+    }
+  }
+  if (!entry.removing.length) delete registry.projects[name];
+}
+
+// 显式归档只处理用户指名的一个真实顶层目录，不顺带处理其他项目或过期归档。
+function archiveByName(cfg, name, apply) {
+  if (cfg.projectDeletePolicy !== 'any-agent-archive' || !validProject(cfg,name))
+    throw Error('项目名或归档策略不允许');
+  const item = listDiskSharedProjects(cfg).find(p=>p.name===name);
+  if (!item || !fs.lstatSync(item.path).isDirectory()) throw Error('找不到指定的顶层共享项目');
+  checkArchiveRoot(cfg);
+  const preview = {name,path:item.path,retentionDays:cfg.deletedRetentionDays,agents:cfg.enabledAgents};
+  if (!apply) return {...preview,applied:false};
+  const registry = readStateJsonStrict(cfg.registryFile, {projects:{}});
+  registry.projects = Object.assign(Object.create(null),registry.projects);
+  const adapters = cfg.enabledAgents.map(k=>ADAPTERS[k]).filter(a=>a && a.isInstalled(cfg));
+  if (!Object.hasOwn(registry.projects,name) || registry.projects[name].removing)
+    registry.projects[name] = {registeredIn:{}};
+  registry.projects[name].path = item.path;
+  writeJsonAtomic(cfg.registryFile, registry);
+  const archived = archiveEntireSharedProject(cfg,name,item.path,'manual');
+  if (!archived) throw Error('项目被占用，未归档');
+  queueRemoval(cfg,registry,name,adapters,'manual');
+  const unregisteredFromPeers = [];
+  retryRemoval(cfg,registry,name,adapters,unregisteredFromPeers);
+  writeJsonAtomic(cfg.registryFile,registry);
+  const retired = archivedLinks(cfg,true,path.basename(archived.archivedTo));
+  return {...preview,applied:true,archived,unregisteredFromPeers,removals:removalStatus(registry),retired};
+}
+
 function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
   const registry = readOnlyStatus
     ? (fs.existsSync(cfg.registryFile) ? JSON.parse(fs.readFileSync(cfg.registryFile,'utf8').replace(/^\uFEFF/,'')) : {projects:{}})
     : readStateJsonStrict(cfg.registryFile, { projects: {} });
-  if (!registry.projects || typeof registry.projects !== 'object') registry.projects = {};
+  registry.projects = Object.assign(Object.create(null),registry.projects);
 
-  const activeAdapters = cfg.enabledAgents
-    .map((k) => ADAPTERS[k])
-    .filter((ad) => ad && ad.isInstalled(cfg));
-
+  const beforeSync=readOnlyStatus ? '' : JSON.stringify(registry);
+  cfg.codexSources=Array.isArray(registry.codexSources) ? registry.codexSources : [];
+  const diskProjects=listDiskSharedProjects(cfg);
+  const originalEntries=new Map(diskProjects.map(p=>[p.name,JSON.stringify(registry.projects[p.name])]));
+  const activeAdapters = cfg.enabledAgents.map(k=>ADAPTERS[k]).filter(ad=>ad && ad.isInstalled(cfg));
   const agentSnapshots = {};
   for (const ad of activeAdapters) {
-    agentSnapshots[ad.key] = ad.readProjects(cfg);
+    let snap=ad.readProjects(cfg,readOnlyStatus);
+    if (ad.key==='codex' && !readOnlyStatus && snap.reliable) {
+      // 普通同步复用本轮主库快照。疑似删除时另取新副本核对全部清单。
+      if (diskProjects.some(p=>registry.projects[p.name]?.registeredIn?.codex &&
+          !snap.projectsByPath.has(normalizeWinPath(p.path).toLowerCase()))) snap=ad.readProjects(cfg,true);
+      if (snap.reliable) registry.codexSources=snap.sources;
+    }
+    agentSnapshots[ad.key]=snap;
   }
-
-  const diskProjects = listDiskSharedProjects(cfg);
 
   if (readOnlyStatus) {
     const perAgent = {};
     for (const [k, snap] of Object.entries(agentSnapshots)) {
       perAgent[k] = {
         reliable: snap.reliable,
+        ...(k==='codex' ? {missingSources:snap.absent,
+          ...(snap.legacyJsonMigrated ? {legacyJsonMigrated:true} : {}),
+          sourceCounts:Object.fromEntries(Object.entries(snap.bySource).map(([source,paths])=>
+            [source,diskProjects.filter(p=>paths.has(normalizeWinPath(p.path).toLowerCase())).length])),
+          disagreement:diskProjects.filter(p=>{
+            const key=normalizeWinPath(p.path).toLowerCase();
+            const sets=(snap.activeSources || Object.keys(snap.bySource)).map(s=>snap.bySource[s]).filter(Boolean);
+            return snap.projectsByPath.has(key) && sets.some(set=>!set.has(key));
+          }).map(p=>p.name)} : {}),
         registeredSharedProjects: diskProjects
           .filter((p) => snap.projectsByPath.has(normalizeWinPath(p.path).toLowerCase()))
           .map((p) => p.name),
@@ -343,13 +456,45 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
       projectDeletePolicy: cfg.projectDeletePolicy,
       deletedRetentionDays: cfg.deletedRetentionDays,
       confirmSeconds: cfg.confirmSeconds,
+      removals: removalStatus(registry),
       pending: Object.entries(registry.projects).filter(([,v]) => Object.keys(v.pending || {}).length).map(([name,v]) => ({name, missingSince:v.pending})),
       diskSharedProjects: diskProjects.map((p) => p.name),
       perAgent,
     };
   }
 
-  // 1. 先清理已满 7 天的 deleted-projects
+  // 客户端消失、禁用、清单损坏后，回归时只能重新登记，不能继承旧删除依据。
+  const suspended = new Set();
+  // 安装目录被替换，即便两次检查之间没看见空表，也应先从磁盘重新登记。
+  const homes = {claude:path.join(cfg.home,'.claude'),antigravity:path.join(cfg.home,'.gemini','config'),
+    codex:process.env.CODEX_HOME || path.join(cfg.home,'.codex'),
+    deepseekharness:process.env.DSH_HOME || path.join(cfg.home,'.dsh')};
+  const previousHomes = registry.clientHomes || {};
+  registry.clientHomes = Object.fromEntries(activeAdapters.map(ad=>[ad.key,fileIdentity(homes[ad.key])]));
+  const changed = new Set(activeAdapters.filter(ad=>Object.hasOwn(previousHomes,ad.key) &&
+    previousHomes[ad.key] !== registry.clientHomes[ad.key]).map(ad=>ad.key));
+  for (const proj of diskProjects) {
+    const entry = registry.projects[proj.name];
+    const identity = fileIdentity(proj.path);
+    if (!identity) throw Error('项目目录变化，停止本轮同步');
+    const previous = entry?.identity || Object.values(entry?.pending || {})[0]?.identity;
+    if (entry?.removing || (previous && previous !== identity)) {
+      if (!entry.removing) markProject(registry,proj.name,'replaced');
+      delete registry.projects[proj.name];
+      continue;
+    }
+    for (const key of Object.keys(entry?.registeredIn || {})) {
+      if (agentSnapshots[key]?.reliable && !changed.has(key)) continue;
+      entry.offline ||= {};
+      entry.offline[key] = true;
+      delete entry.registeredIn[key];
+      if (entry.pending) delete entry.pending[key];
+      suspended.add(key);
+    }
+  }
+  if (suspended.size) writeJsonAtomic(cfg.registryFile,registry);
+  const retired = archivedLinks(cfg,true);
+  // 先核对历史联接再按保留期清理。
   const purgedExpiredProjects = purgeExpiredDeletedArchivesWrapper(cfg);
 
   const archivedProjects = [];
@@ -357,17 +502,57 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
   const unregisteredFromPeers = [];
 
   // 2. 检测“客户端删除项目”事件（选项 A：任意一个已注册客户端中删除该项目 -> 整项目归档 7 天 + 从其余客户端移除）
+  // 熔断保护：在逐项目判定前，按客户端统计共享项目可见情况。
+  // 若某端先前已登记至少一个共享项目而本次观测到的共享项目全空（即使仍残留非共享目录），
+  // 疑似卸载、重装或配置重置，直接熔断跳过该端删除判定；
+  // 多项同时消失需要复核，正常单项目移除沿用原来的等待期。
+  const agentCircuitOpen = new Set();
+  const partialLoss = new Set();
+  if (cfg.projectDeletePolicy === 'any-agent-archive') {
+    for (const ad of activeAdapters) {
+      const snap = agentSnapshots[ad.key];
+      if (!snap.reliable) continue;
+      let registeredCount = 0;
+      let visibleSharedCount = 0;
+      for (const proj of diskProjects) {
+        const regEntry = registry.projects[proj.name];
+        if (!regEntry?.registeredIn?.[ad.key]) continue;
+        registeredCount++;
+        const normLower = normalizeWinPath(proj.path).toLowerCase();
+        if (snap.projectsByPath.has(normLower)) visibleSharedCount++;
+      }
+      // 部分恢复与主动批量删除难以区分，保留现场等明确指令。
+      if (visibleSharedCount && registeredCount-visibleSharedCount>=2) partialLoss.add(ad.key);
+      if (registeredCount > 0 && visibleSharedCount === 0) {
+        agentCircuitOpen.add(ad.key);
+        // 清除旧基准，防止重置后的部分回填被下一轮误判为主动删除。
+        for (const proj of diskProjects) {
+          const entry = registry.projects[proj.name];
+          if (entry?.registeredIn) delete entry.registeredIn[ad.key];
+          if (entry?.pending) delete entry.pending[ad.key];
+        }
+        logInfo(
+          cfg,
+          `[熔断保护] ${ad.key} 先前登记 ${registeredCount} 个共享项目，本次可见共享项目全空（0/${registeredCount}），疑似卸载或配置重置，已跳过整项目归档与跨端删除`
+        );
+      }
+    }
+  }
+
+  if (agentCircuitOpen.size) writeJsonAtomic(cfg.registryFile,registry);
   const survivingDiskProjects = [];
   for (const proj of diskProjects) {
     const normLower = normalizeWinPath(proj.path).toLowerCase();
     const regEntry = registry.projects[proj.name] || { registeredIn: {} };
     const prevRegIn = regEntry.registeredIn || {};
 
-    // 只接受同一端对同一实体目录的连续可靠观测。空库熔断优先。
+    // 只接受同一端对同一实体目录的连续可靠观测。批量/空库熔断优先。
     let deletedByAgent = '';
     const st = fs.lstatSync(proj.path, { bigint: true });
     if (!st.isDirectory() || st.isSymbolicLink()) throw Error('项目目录已变化');
     const identity = [st.dev, st.ino, st.birthtimeNs].join('-');
+    if (regEntry.identity && regEntry.identity !== identity) throw Error('项目目录已替换，等待重新登记');
+    regEntry.identity = identity;
     const previous = regEntry.pending || {};
     const pending = {};
     const now = Date.now();
@@ -375,9 +560,14 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
       const snap = agentSnapshots[ad.key];
       if (!prevRegIn[ad.key] || !snap.reliable || snap.projectsByPath.has(normLower) ||
           cfg.projectDeletePolicy !== 'any-agent-archive') continue;
-      const count = Object.values(registry.projects).filter(v => v.registeredIn?.[ad.key]).length;
-      if (count >= 2 && !snap.totalRecords) continue;
+      if (agentCircuitOpen.has(ad.key)) continue;
+      if (!snap.totalRecords) continue;
       const last = previous[ad.key];
+      if (partialLoss.has(ad.key) || last?.review ||
+          (ad.key==='codex' && !cfg.codexSources.length && snap.sources.length<3)) {
+        pending[ad.key] = {since:last?.since || now,identity,review:true};
+        continue;
+      }
       if (last?.identity === identity && Number.isSafeInteger(last.since) && last.since <= now) {
         pending[ad.key] = last;
         if (now - last.since >= cfg.confirmSeconds * 1000) deletedByAgent = ad.key;
@@ -389,18 +579,16 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
     regEntry.pending = pending;
     registry.projects[proj.name] = regEntry;
 
-    if (deletedByAgent && cfg.projectDeletePolicy === 'any-agent-archive') {
+    if (deletedByAgent && validProject(cfg,proj.name) && cfg.projectDeletePolicy === 'any-agent-archive') {
+      if (fileIdentity(proj.path) !== identity) throw Error('复核时目录已替换，取消归档');
       const archRes = archiveEntireSharedProject(cfg, proj.name, proj.path, deletedByAgent);
       if (archRes) {
         archivedProjects.push(archRes);
-        // 同步从其余所有指定 Agent 侧栏移除该项目
-        for (const peer of activeAdapters) {
-          if (peer.key === deletedByAgent) continue;
-          if (peer.unregisterProject(cfg, proj.path)) {
-            unregisteredFromPeers.push({ project: proj.name, agent: peer.key });
-          }
-        }
-        delete registry.projects[proj.name];
+        regEntry.path = proj.path;
+        queueRemoval(cfg,registry,proj.name,activeAdapters,deletedByAgent);
+        const links = archivedLinks(cfg,true,path.basename(archRes.archivedTo));
+        retired.links.push(...links.links);
+        retired.errors.push(...links.errors);
         continue;
       }
     }
@@ -408,20 +596,15 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
     survivingDiskProjects.push(proj);
   }
 
-  // 同时清理用户直接在资源管理器里手动删掉的共享项目在其他客户端的残留条目
-  const survivingNames = new Set(survivingDiskProjects.map((p) => p.name));
-  for (const [trackedName, trackedInfo] of Object.entries(registry.projects)) {
-    if (!survivingNames.has(trackedName)) {
-      const oldPath = trackedInfo.path || path.join(cfg.projectRoot, trackedName);
-      if (!fs.existsSync(oldPath)) {
-        for (const ad of activeAdapters) {
-          if (ad.unregisterProject(cfg, oldPath)) {
-            unregisteredFromPeers.push({ project: trackedName, agent: ad.key });
-          }
-        }
-        delete registry.projects[trackedName];
-      }
-    }
+  // 资源管理器直接移除的项目和已归档项目共用重试流程。只根据合法顶层名称构造路径。
+  const survivingNames = new Set(survivingDiskProjects.map(p => p.name));
+  for (const [name,entry] of Object.entries(registry.projects)) {
+    if (survivingNames.has(name) || !validProject(cfg,name)) continue;
+    const target = path.join(cfg.projectRoot,name);
+    if ((entry.path && entry.path !== target) || fs.lstatSync(target,{throwIfNoEntry:false})) continue;
+    entry.path = target;
+    queueRemoval(cfg,registry,name,activeAdapters);
+    retryRemoval(cfg,registry,name,activeAdapters,unregisteredFromPeers);
   }
 
   // 3. 将所有存活的顶层共享项目双向注册到每一个已安装的指定 Agent 中！
@@ -436,11 +619,12 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
 
     for (const ad of activeAdapters) {
       const snap = agentSnapshots[ad.key];
+      if (!snap.reliable && (snap.corrupt || suspended.has(ad.key) || regEntry.offline?.[ad.key])) continue;
       if (snap.projectsByPath.has(normLower)) {
         const existing = snap.projectsByPath.get(normLower);
         regEntry.registeredIn[ad.key] = existing.id || true;
       } else {
-        if (regEntry.pending?.[ad.key] || (!snap.reliable && regEntry.registeredIn[ad.key])) continue;
+        if (regEntry.pending?.[ad.key]) continue;
         const newId = ad.registerProject(cfg, proj.name, proj.path);
         if (newId) {
           regEntry.registeredIn[ad.key] = newId;
@@ -448,13 +632,17 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
           logInfo(cfg, `已将共享项目 "${proj.name}" 自动注册至 ${ad.key} (${newId})`);
         }
       }
+      if (regEntry.registeredIn[ad.key] && regEntry.offline) {
+        delete regEntry.offline[ad.key];
+        if (!Object.keys(regEntry.offline).length) delete regEntry.offline;
+      }
     }
 
-    regEntry.updatedAt = new Date().toISOString();
+    if (JSON.stringify(regEntry)!==originalEntries.get(proj.name)) regEntry.updatedAt=new Date().toISOString();
     registry.projects[proj.name] = regEntry;
   }
 
-  writeJsonAtomic(cfg.registryFile, registry);
+  if (JSON.stringify(registry)!==beforeSync) writeJsonAtomic(cfg.registryFile,registry);
 
   return {
     version: SCRIPT_VERSION,
@@ -464,6 +652,8 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
     registeredActions,
     archivedProjects,
     unregisteredFromPeers,
+    removals: removalStatus(registry),
+    retired,
     purgedExpiredProjects,
   };
 }
@@ -474,6 +664,7 @@ function purgeExpiredDeletedArchivesWrapper(cfg) {
 
 function syncSharedProjects(options = {}) {
   const cfg = loadProjectSyncConfig();
+  cfg.codexSnapshot=options.codexSnapshot;
   if (options.statusOnly) return syncSharedProjectsUnlocked(cfg,true);
   return withFileLock(cfg.lockFile, () =>
     syncSharedProjectsUnlocked(cfg, Boolean(options.statusOnly))
@@ -482,15 +673,28 @@ function syncSharedProjects(options = {}) {
 
 function main() {
   const args = process.argv.slice(2);
-  if (args.includes('--version')) {
+  if (args.length === 1 && args[0] === '--version') {
     console.log(SCRIPT_VERSION);
     return;
   }
-  const hookMode = args.includes('--hook');
+  const hookMode = args.length === 1 && args[0] === '--hook';
   const statusOnly = args.includes('--status');
-  const cfg = loadProjectSyncConfig();
+  let cfg;
 
   try {
+    cfg = loadProjectSyncConfig();
+    if (args[0] === '--archive-project' || args[0] === '--retire-links') {
+      const archive = args[0] === '--archive-project';
+      const required = archive ? 2 : 1;
+      const apply = args.length === required + 1 && args[required] === '--apply';
+      if ((!apply && args.length !== required) || (archive && args[1]?.startsWith('--')))
+        throw Error('请核对项目名称和 --apply 参数');
+      const execute = () => archive ? archiveByName(cfg,args[1],apply) : archivedLinks(cfg,apply);
+      const result = apply ? withFileLock(cfg.lockFile, execute) : execute();
+      console.log(JSON.stringify(result,null,2));
+      if (result.errors?.length || result.retired?.errors.length) process.exitCode = 2;
+      return;
+    }
     if (args.includes('--restore-project')) {
       if (args[0] !== '--restore-project' || !(args.length === 2 || (args.length === 3 && args[2] === '--apply'))) throw Error('恢复参数错误');
       const name = args[args.indexOf('--restore-project') + 1];
@@ -498,7 +702,7 @@ function main() {
       console.log(JSON.stringify(result, null, 2));
       return;
     }
-    if (args.some(a => !['--status','--hook'].includes(a))) throw Error('未知参数，未执行项目同步');
+    if (args.length > 1 || args.some(a => !['--status','--hook'].includes(a))) throw Error('未知参数，未执行项目同步');
     const res = syncSharedProjects({ statusOnly });
     if (hookMode) {
       process.stdout.write('{}\n');
@@ -506,7 +710,7 @@ function main() {
       console.log(JSON.stringify(res, null, 2));
     }
   } catch (err) {
-    logErr(cfg, err);
+    if (cfg) logErr(cfg, err);
     if (hookMode) {
       process.stdout.write('{}\n');
     } else {

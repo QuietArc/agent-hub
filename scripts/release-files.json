@@ -25,6 +25,7 @@
     "scripts/check-release.cjs",
     "scripts/core/common.cjs",
     "scripts/core/events.cjs",
+    "scripts/core/retirelinks.cjs",
     "scripts/core/transaction.cjs",
     "scripts/modules/plugins.cjs",
     "scripts/modules/projects.cjs",
@@ -42,6 +43,8 @@
     "templates/sync-session-template.cjs",
     "templates/workspace-rule.md",
     "tests/automation.cjs",
+    "tests/project-lifecycle.cjs",
+    "tests/protections.cjs",
     "tests/public.cjs",
     "tests/regression.cjs",
     "tests/safety.cjs"

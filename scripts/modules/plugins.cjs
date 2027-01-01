@@ -23,7 +23,7 @@ const os = require('os');
 const { execFileSync } = require('child_process');
 
 const tx=require('../core/transaction.cjs');
-const SCRIPT_VERSION = '3.5.0';
+const SCRIPT_VERSION = '3.5.5';
 
 const PLUGIN_ROOT = process.env.AI_AGENT_PLUGIN_ROOT || path.join((path.basename(__dirname) === '_tools' ? path.resolve(__dirname, '../..') : path.join(require('node:os').homedir(), 'AgentHub')), 'Plugin');
 const SHARED_SKILL_DIR = path.join(PLUGIN_ROOT, 'skill');
@@ -39,7 +39,7 @@ const HOME = process.env.AWO_TEST_HOME || os.homedir();
 
 const MAX_LOG_BYTES = 1024 * 1024;
 const MAX_LOG_BACKUPS = 3;
-const LOCK_MAX_WAIT_MS = 1800;
+const LOCK_MAX_WAIT_MS = Number(process.env.AWO_LOCK_WAIT_MS) || 6000;
 const LOCK_RETRY_INTERVAL_MS = 60;
 const LOCK_STALE_MS = 10000;
 
@@ -117,7 +117,7 @@ const TARGETS = {
 
 // ===================== 基础工具、日志轮转、原子读写与跨进程锁 =====================
 
-const { ensureDir, readJsonSafe, sleepSync, writeJsonAtomic, isSymlinkOrJunction: isReparsePoint, normalizeAgentKeyAlias: normalizeTargetKeyAlias, withFileLock: lock } = require('../core/common.cjs');
+const { readAgentConfig, ensureDir, readJsonSafe, sleepSync, writeJsonAtomic, isSymlinkOrJunction: isReparsePoint, normalizeAgentKeyAlias: normalizeTargetKeyAlias, withFileLock: lock } = require('../core/common.cjs');
 function rotateLogIfNeeded(logPath) {
   try {
     if (!fs.existsSync(logPath)) return;
@@ -410,7 +410,8 @@ function removeManagedPluginShell(shellDir) {
     removeLinkOrArchiveRealPath(shellDir, 'shell-link');
     return;
   }
-  // 校验确实是本脚本生成的外壳目录：仅移除内部 Junction，其余拷贝的清单壳移至 _archive
+  tx.verifyShell(shellDir,path.join(SHARED_PLUGIN_DIR,path.basename(shellDir)),SHELL_MARKER_FILE);
+  // 只移除已核实的联接，其余文件保留在归档中。
   for (const child of fs.readdirSync(shellDir, { withFileTypes: true })) {
     const childPath = path.join(shellDir, child.name);
     if (isReparsePoint(childPath)) {
@@ -431,7 +432,9 @@ function syncSinglePluginShell(srcPath, dstPath) {
     changed = true;
   }
 
+  const files=Object.create(null);
   const expectedNames = new Set([SHELL_MARKER_FILE]);
+  if (fs.readdirSync(dstPath).length) tx.verifyShell(dstPath,srcPath,SHELL_MARKER_FILE);
   for (const entry of fs.readdirSync(srcPath, { withFileTypes: true })) {
     if (entry.name.startsWith('.')) continue;
     if (
@@ -461,19 +464,17 @@ function syncSinglePluginShell(srcPath, dstPath) {
       createDirLink(dItem, sItem);
       changed = true;
     } else if (entry.isFile()) {
-      let needCopy = !fs.existsSync(dItem) || isReparsePoint(dItem);
-      if (!needCopy) {
-        const sStat = fs.statSync(sItem);
-        const dStat = fs.statSync(dItem);
-        if (sStat.size !== dStat.size || Math.abs(sStat.mtimeMs - dStat.mtimeMs) > 1000) {
-          needCopy = !fs.readFileSync(sItem).equals(fs.readFileSync(dItem));
-        }
-      }
-      if (needCopy) {
-        if (isReparsePoint(dItem)) removeLinkOrArchiveRealPath(dItem, 'shell-file-link');
-        fs.copyFileSync(sItem, dItem);
-        changed = true;
-      }
+      const hash=files[entry.name]=tx.fingerprint(sItem);
+      const old=fs.lstatSync(dItem,{throwIfNoEntry:false});
+      if (old?.isFile() && tx.fingerprint(dItem)===hash) continue;
+      if (old?.isSymbolicLink()) removeLinkOrArchiveRealPath(dItem,'shell-file-link');
+      const stage=dItem+'.tmp-'+require('node:crypto').randomUUID();
+      try {
+        fs.copyFileSync(sItem,stage,fs.constants.COPYFILE_EXCL);
+        if (tx.fingerprint(stage)!==hash) throw Error('插件来源已变化');
+        fs.renameSync(stage,dItem);
+      } finally {try {fs.unlinkSync(stage);} catch (_) {}}
+      changed=true;
     }
   }
 
@@ -488,10 +489,10 @@ function syncSinglePluginShell(srcPath, dstPath) {
   const markerPath = path.join(dstPath, SHELL_MARKER_FILE);
   const resolvedSrc = path.resolve(srcPath);
   const existingMarker = readJsonSafe(markerPath, null);
-  if (!existingMarker || existingMarker.source !== resolvedSrc) {
+  if (!existingMarker || existingMarker.source !== resolvedSrc || JSON.stringify(existingMarker.files)!==JSON.stringify(files)) {
     writeJsonAtomic(
       markerPath,
-      { managedBy: 'sync-plugins.cjs', version: SCRIPT_VERSION, source: resolvedSrc },
+      { managedBy: 'sync-plugins.cjs', version: SCRIPT_VERSION, source: resolvedSrc, files },
       { skipBackup: true }
     );
     changed = true;
@@ -516,12 +517,13 @@ function syncShellPluginCollection({
 
   for (const entry of fs.readdirSync(targetDir, { withFileTypes: true })) {
     const entryPath = path.join(targetDir, entry.name);
+    if (!prevSet.has(entry.name)) continue;
     const marker = !isReparsePoint(entryPath)
       ? readJsonSafe(path.join(entryPath, SHELL_MARKER_FILE), null)
       : null;
     const isManaged =
-      Boolean(marker && marker.managedBy === 'sync-plugins.cjs') ||
-      (isReparsePoint(entryPath) && prevSet.has(entry.name));
+      (marker?.managedBy === 'sync-plugins.cjs' && sameManifestPath(marker.source,path.join(sourceRoot,entry.name))) ||
+      tx.exactLink(entryPath,path.join(sourceRoot,entry.name));
     if (isManaged && !sharedSet.has(entry.name)) {
       removeManagedPluginShell(entryPath);
       summary.removed.push(entry.name);
@@ -531,6 +533,7 @@ function syncShellPluginCollection({
   for (const name of sharedNames) {
     const srcPath = path.join(sourceRoot, name);
     const dstPath = path.join(targetDir, name);
+    if (isReparsePoint(dstPath) && !tx.exactLink(dstPath,srcPath)) throw Error('同名专有插件联接');
     const existedBefore = fs.existsSync(dstPath) || isReparsePoint(dstPath);
 
     if (existedBefore && !isReparsePoint(dstPath)) {
@@ -571,15 +574,8 @@ function syncLinkedCollection({
     const entryPath = path.join(targetDir, entry.name);
     if (!isReparsePoint(entryPath)) continue;
 
-    let realTarget = '';
-    try {
-      realTarget = fs.readlinkSync(entryPath);
-    } catch (_) {}
-    const pointsToShared =
-      realTarget.toLowerCase().includes(sourceRoot.toLowerCase()) ||
-      (!fs.existsSync(entryPath) && prevSet.has(entry.name));
-
-    if ((pointsToShared || prevSet.has(entry.name)) && !sharedSet.has(entry.name)) {
+    if (prevSet.has(entry.name) && !sharedSet.has(entry.name) &&
+        tx.exactLink(entryPath,path.join(sourceRoot,entry.name))) {
       removeLinkOrArchiveRealPath(entryPath, `${targetKey}-${kind}`);
       summary.removed.push(entry.name);
     }
@@ -590,17 +586,9 @@ function syncLinkedCollection({
     const dstPath = path.join(targetDir, name);
 
     if (isReparsePoint(dstPath)) {
-      let existingTarget = '';
-      try {
-        existingTarget = path.resolve(fs.readlinkSync(dstPath)).replace(/[\\/]+$/, '');
-      } catch (_) {}
-      if (existingTarget.toLowerCase() === path.resolve(srcPath).toLowerCase()) {
-        summary.skipped.push(name);
-        continue;
-      }
-      removeLinkOrArchiveRealPath(dstPath, `${targetKey}-retarget`);
-      createDirLink(dstPath, srcPath);
-      summary.updated.push(name);
+      if (!tx.exactLink(dstPath,srcPath)) throw Error('同名专有联接，跳过写入');
+      summary.skipped.push(name);
+      continue;
     } else if (fs.existsSync(dstPath)) {
       const stat = fs.lstatSync(dstPath);
       if (stat.isDirectory()) {
@@ -680,20 +668,11 @@ function syncManifestCollection({
   const cleanedJunctions = [];
   if (cleanupDir && fs.existsSync(cleanupDir)) {
     const prevSet = new Set(Array.isArray(prevManagedNames) ? prevManagedNames : []);
-    const sharedSet = new Set(Array.isArray(sharedNames) ? sharedNames : []);
     for (const entry of fs.readdirSync(cleanupDir, { withFileTypes: true })) {
       const entryPath = path.join(cleanupDir, entry.name);
       if (!isReparsePoint(entryPath)) continue;
 
-      let realTarget = '';
-      try {
-        realTarget = fs.readlinkSync(entryPath);
-      } catch (_) {}
-      const pointsToShared =
-        realTarget.toLowerCase().includes(sourceRoot.toLowerCase()) ||
-        (!fs.existsSync(entryPath) && (prevSet.has(entry.name) || sharedSet.has(entry.name)));
-
-      if (pointsToShared || prevSet.has(entry.name) || sharedSet.has(entry.name)) {
+      if (prevSet.has(entry.name) && tx.exactLink(entryPath,path.join(SHARED_SKILL_DIR,entry.name))) {
         removeLinkOrArchiveRealPath(entryPath, 'agy-stale-junction');
         cleanedJunctions.push(entry.name);
       }
@@ -820,22 +799,20 @@ function renderTomlMcpBlock(sharedServers) {
   return lines.join('\r\n');
 }
 
-function stripTomlSection(tomlText, serverKey) {
-  const lines = tomlText.split(/\r?\n/);
-  const out = [];
-  const escaped = serverKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const sectionRe = new RegExp(
-    `^\\s*\\[mcp_servers\\.(?:${escaped}|"${escaped}"|'${escaped}')(\\.|\\])`
-  );
-  let skipping = false;
-  for (const line of lines) {
-    if (/^\s*\[/.test(line)) {
-      skipping = sectionRe.test(line);
-      if (skipping) continue;
-    }
-    if (!skipping) out.push(line);
+// 托管段外的同名表保留原样，兼容带空白和引号的 TOML 键。
+function hasLocalMcp(text,key) {
+  const escaped=key.replace(/[.*+?^{}$()|[\]\\]/g,'\\$&');
+  const parent="(?:mcp_servers|\"mcp_servers\"|'mcp_servers')";
+  const name='(?:'+escaped+'|"'+escaped+'"|\''+escaped+'\')';
+  const qualified=new RegExp('^\\s*(?:\\[\\[?\\s*)?'+parent+'\\s*\\.\\s*'+name+'\\s*(?:\\.|\\]|=)');
+  const group=new RegExp('^\\s*\\[\\s*'+parent+'\\s*\\]');
+  const member=new RegExp('^\\s*'+name+'\\s*(?:\\.|=)');
+  let inside=false;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) inside=group.test(line);
+    if (qualified.test(line) || (inside && member.test(line))) return true;
   }
-  return out.join('\r\n');
+  return false;
 }
 
 function writeTextAtomic(filePath, content) {
@@ -870,10 +847,6 @@ function syncMcpToml(mcpTomlFile, sharedServers, prevManagedKeys) {
   );
   text = text.replace(blockRe, '\r\n');
 
-  for (const key of [...nextKeys, ...removed]) {
-    text = stripTomlSection(text, key);
-  }
-
   text = text.replace(/(\r?\n){3,}/g, '\r\n\r\n').trimEnd();
   const block = renderTomlMcpBlock(sharedServers);
   const finalText = block ? `${text}\r\n\r\n${block}\r\n` : text ? `${text}\r\n` : '';
@@ -886,22 +859,16 @@ function cleanLegacyDirs(target, sharedSkills) {
   const cleaned = [];
   const sharedSet = new Set(sharedSkills);
   for (const legacyDir of target.legacySkillDirs || []) {
-    if (!fs.existsSync(legacyDir)) continue;
+    if (!fs.existsSync(legacyDir) || isReparsePoint(legacyDir)) continue;
     const entries = fs.readdirSync(legacyDir, { withFileTypes: true });
-    let remaining = 0;
     for (const entry of entries) {
       const fullPath = path.join(legacyDir, entry.name);
-      if (entry.isDirectory() && sharedSet.has(entry.name)) {
+      if (sharedSet.has(entry.name) && tx.exactLink(fullPath,path.join(SHARED_SKILL_DIR,entry.name))) {
         removeLinkOrArchiveRealPath(fullPath, 'legacy-skill');
         cleaned.push(fullPath);
-      } else {
-        remaining++;
       }
     }
-    if (remaining === 0) {
-      removeLinkOrArchiveRealPath(legacyDir, 'empty-legacy-dir');
-      cleaned.push(legacyDir);
-    }
+
   }
   return cleaned;
 }
@@ -974,45 +941,32 @@ function uninstallTarget(key, target, prevManaged, restoreBackup = false) {
     for (const entry of fs.readdirSync(target.skillsDir, { withFileTypes: true })) {
       const entryPath = path.join(target.skillsDir, entry.name);
       if (!isReparsePoint(entryPath)) continue;
-      let realTarget = '';
-      try {
-        realTarget = fs.readlinkSync(entryPath);
-      } catch (_) {}
-      if (
-        prevSkills.has(entry.name) ||
-        realTarget.toLowerCase().includes(SHARED_SKILL_DIR.toLowerCase())
-      ) {
+      if (prevSkills.has(entry.name) && tx.exactLink(entryPath,path.join(SHARED_SKILL_DIR,entry.name))) {
         removeLinkOrArchiveRealPath(entryPath, `uninstall-${key}-skill`);
         result.skillsRemoved.push(entry.name);
       }
     }
   }
 
-  // 2. 移除托管 Plugins（绝不触碰 非托管专有插件）
+  // 2. 移除托管 Plugins（绝不触碰非托管专有插件）
   if (target.pluginsDir && fs.existsSync(target.pluginsDir)) {
     const prevPlugins = new Set(prev.plugins || []);
     for (const entry of fs.readdirSync(target.pluginsDir, { withFileTypes: true })) {
       const entryPath = path.join(target.pluginsDir, entry.name);
+      if (!prevPlugins.has(entry.name)) continue;
       if (key === 'antigravity') {
         const marker = !isReparsePoint(entryPath)
           ? readJsonSafe(path.join(entryPath, SHELL_MARKER_FILE), null)
           : null;
         if (
-          (marker && marker.managedBy === 'sync-plugins.cjs') ||
-          (isReparsePoint(entryPath) && prevPlugins.has(entry.name))
+          (marker?.managedBy === 'sync-plugins.cjs' && sameManifestPath(marker.source,path.join(SHARED_PLUGIN_DIR,entry.name))) ||
+          (prevPlugins.has(entry.name) && tx.exactLink(entryPath,path.join(SHARED_PLUGIN_DIR,entry.name)))
         ) {
           removeManagedPluginShell(entryPath);
           result.pluginsRemoved.push(entry.name);
         }
       } else if (isReparsePoint(entryPath)) {
-        let realTarget = '';
-        try {
-          realTarget = fs.readlinkSync(entryPath);
-        } catch (_) {}
-        if (
-          prevPlugins.has(entry.name) ||
-          realTarget.toLowerCase().includes(SHARED_PLUGIN_DIR.toLowerCase())
-        ) {
+        if (prevPlugins.has(entry.name) && tx.exactLink(entryPath,path.join(SHARED_PLUGIN_DIR,entry.name))) {
           removeLinkOrArchiveRealPath(entryPath, `uninstall-${key}-plugin`);
           result.pluginsRemoved.push(entry.name);
         }
@@ -1216,7 +1170,7 @@ function runDoctor() {
 
   for (const [key, managedInfo] of Object.entries(state)) {
     const target = TARGETS[key];
-    if (!target) continue;
+    if (!target || managedInfo?.paused === true) continue;
     const tReport = {
       skillsMode: target.skillsManifestFile ? 'manifest' : 'junction',
       pluginsMode: key === 'antigravity' ? 'shell' : target.pluginsDir ? 'junction' : 'none',
@@ -1227,10 +1181,15 @@ function runDoctor() {
     };
 
     if (target.skillsManifestFile) {
+      const activeRoot = managedInfo.manifestSource || SHARED_SKILL_DIR;
+      const activeRootOk = fs.lstatSync(activeRoot, { throwIfNoEntry: false })?.isDirectory() && !isReparsePoint(activeRoot);
+      if (!activeRootOk) {
+        issues.push(`[${key}] skills manifest source directory missing or invalid: ${activeRoot}`);
+      }
       try {
         const m = readJsonStrictOrInit(target.skillsManifestFile, null);
         const entries = m && Array.isArray(m.entries) ? m.entries : [];
-        const hasSource = entries.some((e) => e && sameManifestPath(e.path, managedInfo.manifestSource || SHARED_SKILL_DIR));
+        const hasSource = entries.some((e) => e && sameManifestPath(e.path, activeRoot));
         if (!hasSource) {
           issues.push(
             `[${key}] skills manifest missing shared skill path: ${target.skillsManifestFile}`
@@ -1241,9 +1200,10 @@ function runDoctor() {
       }
       for (const sName of managedInfo.skills || []) {
         const srcPath = path.join(SHARED_SKILL_DIR, sName);
-        if (!fs.existsSync(path.join(srcPath, 'SKILL.md'))) {
+        const viewPath = path.join(activeRoot, sName);
+        if (!fs.existsSync(path.join(srcPath, 'SKILL.md')) || !activeRootOk || !fs.existsSync(path.join(viewPath, 'SKILL.md'))) {
           tReport.brokenSkills.push(sName);
-          issues.push(`[${key}] Managed shared skill missing SKILL.md: ${srcPath}`);
+          issues.push(`[${key}] Managed shared skill missing SKILL.md in source or active manifest view: ${viewPath}`);
         }
       }
       if (target.skillsDir && fs.existsSync(target.skillsDir)) {
@@ -1259,7 +1219,7 @@ function runDoctor() {
     } else {
       for (const sName of managedInfo.skills || []) {
         const linkPath = path.join(target.skillsDir, sName);
-        if (!fs.existsSync(path.join(linkPath, 'SKILL.md'))) {
+        if (!tx.exactLink(linkPath,path.join(SHARED_SKILL_DIR,sName)) || !fs.existsSync(path.join(linkPath,'SKILL.md'))) {
           tReport.brokenSkills.push(sName);
           issues.push(`[${key}] Managed skill link broken or missing SKILL.md: ${linkPath}`);
         }
@@ -1268,7 +1228,7 @@ function runDoctor() {
     if (target.pluginsDir) {
       for (const pName of managedInfo.plugins || []) {
         const linkPath = path.join(target.pluginsDir, pName);
-        if (!fs.existsSync(linkPath)) {
+        if (!fs.existsSync(linkPath) || (key!=='antigravity' && !tx.exactLink(linkPath,path.join(SHARED_PLUGIN_DIR,pName)))) {
           tReport.brokenPlugins.push(pName);
           issues.push(`[${key}] Managed plugin link broken: ${linkPath}`);
         } else if (key === 'antigravity' && isReparsePoint(linkPath)) {
@@ -1304,8 +1264,9 @@ function runDoctor() {
   };
   for (const [label, logPath] of Object.entries(logCandidates)) {
     if (fs.existsSync(logPath) && fs.statSync(logPath).size > 0) {
-      checks.errorLogs[label] = logPath;
-      issues.push(`Non-empty error log detected (${label}): ${logPath}`);
+      const lastWrite=fs.statSync(logPath).mtime.toISOString();
+      checks.errorLogs[label]={status:'recorded',lastWrite,path:logPath};
+      warnings.push('有历史错误记录 '+label+'，最后写入 '+lastWrite);
     } else {
       checks.errorLogs[label] = 'clean';
     }
@@ -1405,11 +1366,13 @@ function syncMcpDshCordis(patchFiles, sharedServers, prevManagedKeys) {
 
 function loadEnabledAgentsFromAwoConfig() {
   const projRoot = process.env.AWO_PROJECT_ROOT || path.join((path.basename(__dirname) === '_tools' ? path.resolve(__dirname, '../..') : path.join(require('node:os').homedir(), 'AgentHub')), 'Project');
-  const cfgPath = path.join(projRoot, '_tools', 'awo-config.json');
-  const parsed = readJsonSafe(cfgPath, null);
-  if (parsed && Array.isArray(parsed.enabledAgents) && parsed.enabledAgents.length > 0) {
-    return parsed.enabledAgents.map(normalizeTargetKeyAlias);
-  }
+  const cfgPath = process.env.AWO_CONFIG_FILE || path.join(projRoot, '_tools', 'awo-config.json');
+  if (fs.existsSync(cfgPath)) {
+    const parsed = readAgentConfig([cfgPath]);
+    if (parsed.invalidConfig)
+      throw Error('启用名单无效，已停止自动分发');
+    if (Array.isArray(parsed.enabledAgents)) return parsed.enabledAgents.map(normalizeTargetKeyAlias);
+  } else if (process.argv.includes('--hook')) return [];
   return ['antigravity', 'codex', 'claude', 'deepseekharness'];
 }
 
@@ -1423,8 +1386,11 @@ function parseArgs() {
   let restoreBackup = false;
   let versionMode = false;
 
+  const seen=new Set();
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === '--target' && args[i + 1]) {
+    if(seen.has(args[i])) throw Error('重复参数，未执行同步');
+    seen.add(args[i]);
+    if (args[i] === '--target' && args[i + 1] && !args[i+1].startsWith('-')) {
       targetNames = args[i + 1]
         .split(',')
         .map(normalizeTargetKeyAlias)
@@ -1442,16 +1408,31 @@ function parseArgs() {
       restoreBackup = true;
     } else if (args[i] === '--version') {
       versionMode = true;
+    } else if (args[i]==='--rollback' && args[i+1] && !args[i+1].startsWith('-')) {
+      i++;
+    } else if (!['--adopt','--history','--apply','--dry-run'].includes(args[i])) {
+      throw Error('未知或不完整参数，未执行同步。预览请使用 --dry-run');
     }
   }
+  if (!targetNames.length || targetNames.some(k=>!['enabled','all'].includes(k)&&!Object.hasOwn(TARGETS,k)) ||
+      (targetNames.length>1 && targetNames.some(k=>['enabled','all'].includes(k))) ||
+      (seen.has('--apply') && !seen.has('--rollback')) || (restoreBackup && !uninstallMode) ||
+      (seen.has('--adopt') && (hookMode||uninstallMode||seen.has('--dry-run'))) ||
+      (hookMode && (cleanLegacy||uninstallMode||seen.has('--rollback'))))
+    throw Error('目标或参数组合无效，未执行同步');
+  const grouped = targetNames.some(n=>n==='enabled'||n==='all');
   if (targetNames.includes('enabled')) {
     const enabled = loadEnabledAgentsFromAwoConfig();
     targetNames = enabled.filter((k) => TARGETS[k] && fs.existsSync(TARGETS[k].detectDir));
   } else if (targetNames.includes('all')) {
     targetNames = Object.keys(TARGETS).filter((k) => fs.existsSync(TARGETS[k].detectDir));
   }
+  if (hookMode) {
+    const enabled = loadEnabledAgentsFromAwoConfig();
+    targetNames = targetNames.filter(k=>enabled.includes(k) && Object.hasOwn(TARGETS,k) && fs.existsSync(TARGETS[k].detectDir));
+  }
   return {
-    targetNames,
+    targetNames, grouped,
     cleanLegacy,
     hookMode,
     doctorMode,
@@ -1483,6 +1464,64 @@ function distribution(key) {
       .filter(([n])=>allowed('mcp',n))),
     filtered:Boolean(rules.skills?.length),
   };
+}
+
+function normalizeDshCordisMcpBlock(text) {
+  if (!text) return '';
+  const src = String(text).replace(/\r\n/g, '\n');
+  let out = '';
+  let inQuote = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (!inQuote) {
+      if (ch === '"') inQuote = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '\\') {
+      if (src[i + 1] === '\n') {
+        i += 1;
+        while (src[i + 1] === ' ' || src[i + 1] === '\t') i += 1;
+        continue;
+      }
+      if (i + 1 < src.length) {
+        out += ch + src[i + 1];
+        i += 1;
+        continue;
+      }
+    }
+    if (ch === '\n') {
+      while (src[i + 1] === ' ' || src[i + 1] === '\t') i += 1;
+      out += ' ';
+      continue;
+    }
+    if (ch === '"') inQuote = false;
+    out += ch;
+  }
+  out = out.replace(/^([ \t]*args:)[ \t]*\n?[ \t]*\[([\s\S]*?)\]/gm, (_m, head, body) => {
+    const items = [];
+    let cur = '';
+    let q = false;
+    for (let i = 0; i < body.length; i++) {
+      const ch = body[i];
+      if (q) {
+        cur += ch;
+        if (ch === '\\' && i + 1 < body.length) { cur += body[++i]; continue; }
+        if (ch === '"') q = false;
+      } else {
+        if (ch === '"') { q = true; cur += ch; }
+        else if (ch === ',') { if (cur.trim()) items.push(cur.trim()); cur = ''; }
+        else if (!/\s/.test(ch)) cur += ch;
+      }
+    }
+    if (cur.trim()) items.push(cur.trim());
+    return `${head} [${items.join(', ')}]`;
+  });
+  return out
+    .split('\n')
+    .map((line) => line.replace(/[ \t]+$/, ''))
+    .filter((line) => line.length > 0)
+    .join('\n');
 }
 
 function digest(value) {
@@ -1521,7 +1560,11 @@ function mcpPlan(target, servers, prev = {}) {
     const rest = text.replace(local,'');
     expected = (toml ? renderTomlMcpBlock(servers) : renderDshCordisMcpBlock(servers)).replace(/\r\n/g,'\n');
     absent = !local;
-    if (toml) collision ||= names.some(k=>stripTomlSection(rest,k).replace(/\r\n/g,'\n') !== rest);
+    if (!toml) {
+      local = normalizeDshCordisMcpBlock(local);
+      expected = normalizeDshCordisMcpBlock(expected);
+    }
+    if (toml) collision ||= names.some(k=>hasLocalMcp(rest,k));
     else collision ||= names.some(k=>rest.includes('awo-mcp-'+k.replace(/[^A-Za-z0-9_-]/g,'_')));
   }
   const base = prev.mcpDigest;
@@ -1534,12 +1577,49 @@ function mcpPlan(target, servers, prev = {}) {
 }
 
 // 反重力只认真实一级目录。筛选时生成专属只读来源视图，绝不改动公共库。
+function computeSkillsFastFingerprint(sharedSkills) {
+  const hash = require('node:crypto').createHash('sha256');
+  hash.update(JSON.stringify([...sharedSkills].sort()));
+  function walk(dir, rel) {
+    for (const e of fs.readdirSync(dir,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))) {
+      const file = path.join(dir,e.name);
+      if (e.isSymbolicLink() || e.name === '.git') continue;
+      if (e.isDirectory()) walk(file,path.join(rel,e.name));
+      else if (e.isFile()) {
+        const st = fs.statSync(file);
+        hash.update(JSON.stringify([rel,e.name,st.size,Math.trunc(st.mtimeMs)]));
+        // 顶层 SKILL.md 体积小，始终参与内容哈希，防同秒同长改写漏检。
+        if (e.name === 'SKILL.md' && !rel.includes(path.sep)) hash.update(fs.readFileSync(file));
+      }
+    }
+  }
+  for (const n of [...sharedSkills].sort()) walk(path.join(SHARED_SKILL_DIR,n),n);
+  return hash.digest('hex');
+}
+
 function manifestSource(selected,prev,target) {
   const folder = path.join(TOOLS_DIR,'filtered-skills');
   let source = SHARED_SKILL_DIR;
+  let fingerprint;
   if (selected.filtered) {
     ensureDir(folder);
     if (isReparsePoint(folder)) throw Error('筛选目录不可为联接');
+    fingerprint = computeSkillsFastFingerprint(selected.sharedSkills);
+    const prevList = Array.isArray(prev?.skills) ? [...prev.skills].sort() : [];
+    const curList = [...selected.sharedSkills].sort();
+    const sameSkills = prevList.length === curList.length && prevList.every((v,i)=>v===curList[i]);
+    const prevSrc = typeof prev?.manifestSource === 'string' ? prev.manifestSource : '';
+    if (
+      sameSkills &&
+      prev?.manifestFingerprint === fingerprint &&
+      prevSrc &&
+      path.dirname(prevSrc) === folder &&
+      /^[0-9a-f]{64}$/.test(path.basename(prevSrc)) &&
+      !isReparsePoint(prevSrc) &&
+      fs.lstatSync(prevSrc,{throwIfNoEntry:false})?.isDirectory()
+    ) {
+      return { source: prevSrc, fingerprint };
+    }
     const hash = require('node:crypto').createHash('sha256');
     function scan(dir,rel) {
       for (const e of fs.readdirSync(dir,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))) {
@@ -1560,15 +1640,72 @@ function manifestSource(selected,prev,target) {
       fs.renameSync(stage,source);
     }
   }
-  return source;
+  return { source, fingerprint };
 }
 
-function previewSync(targetNames) {
+function rebuildFilteredViewIfMissing(targetSource, skillNames) {
+  const folder = path.join(TOOLS_DIR, 'filtered-skills');
+  if (!targetSource || typeof targetSource !== 'string') return false;
+  if (path.resolve(path.dirname(targetSource)).toLowerCase() !== path.resolve(folder).toLowerCase()) return false;
+  if (!/^[0-9a-f]{64}$/.test(path.basename(targetSource))) return false;
+  if (fs.existsSync(targetSource)) return false;
+  if (!Array.isArray(skillNames) || !skillNames.every(n => typeof n === 'string' && n && fs.lstatSync(path.join(SHARED_SKILL_DIR, n), { throwIfNoEntry: false })?.isDirectory())) {
+    return false;
+  }
+  ensureDir(folder);
+  if (isReparsePoint(folder)) throw Error('筛选目录不可为联接');
+  const stage = fs.mkdtempSync(path.join(folder, 'stage-'));
+  for (const n of skillNames) {
+    fs.cpSync(path.join(SHARED_SKILL_DIR, n), path.join(stage, n), {
+      recursive: true,
+      filter: f => path.basename(f) !== '.git' && !isReparsePoint(f),
+    });
+  }
+  fs.renameSync(stage, targetSource);
+  return true;
+}
+
+function cleanupStaleFilteredSkills(state, home = HOME, keepRecentBatches = 3) {
+  const folder = path.join(TOOLS_DIR,'filtered-skills');
+  if (!fs.existsSync(folder) || isReparsePoint(folder)) return [];
+  const keep = new Set();
+  for (const entry of Object.values(state || {})) {
+    if (entry && typeof entry.manifestSource === 'string') {
+      keep.add(path.resolve(entry.manifestSource).toLowerCase());
+    }
+  }
+  // 保留最近若干条可回滚批次引用的历史视图，防止 --rollback 指向已被清理的路径。
+  try {
+    const doneBatches = tx.history(home).filter(b => b && b.status === 'done').slice(0, keepRecentBatches);
+    for (const item of doneBatches) {
+      const detail = tx.history(home, item.id)[0];
+      const prevSrc = detail?.previous?.manifestSource;
+      if (typeof prevSrc === 'string' && prevSrc) {
+        keep.add(path.resolve(prevSrc).toLowerCase());
+      }
+    }
+  } catch (_) {}
+  const removed = [];
+  for (const e of fs.readdirSync(folder,{withFileTypes:true})) {
+    if (!e.isDirectory() || !/^[0-9a-f]{64}$/.test(e.name)) continue;
+    const full = path.join(folder,e.name);
+    if (isReparsePoint(full)) continue;
+    if (keep.has(path.resolve(full).toLowerCase())) continue;
+    try {
+      fs.rmSync(full,{recursive:true,force:true});
+      removed.push(e.name);
+    } catch (_) {}
+  }
+  return removed;
+}
+
+function previewSync(targetNames,grouped) {
   const state = readJsonStrictOrInit(STATE_FILE, {});
 
   const targets = {};
   for (const key of targetNames) {
     if (!Object.hasOwn(TARGETS, key)) throw Error('未知客户端 ' + key);
+    if (grouped && state[key]?.paused) { targets[key] = {paused:true,skipped:true}; continue; }
     const target = TARGETS[key];
     const selected = distribution(key);
     const names = {skills:selected.sharedSkills,plugins:selected.sharedPlugins,mcp:Object.keys(selected.sharedServers)};
@@ -1584,6 +1721,11 @@ function previewSync(targetNames) {
       };
       if (kind !== 'mcp') {
         const dir = kind === 'skills' ? target.skillsDir : target.pluginsDir;
+        const source = kind === 'skills' ? SHARED_SKILL_DIR : SHARED_PLUGIN_DIR;
+        plan[kind].linkConflicts = [...new Set([...current,...old])].filter(n => {
+          const f = path.join(dir,n);
+          return isReparsePoint(f) && !tx.exactLink(f,path.join(source,n));
+        });
         plan[kind].occupied = current.filter(n => {
           const st = dir && fs.lstatSync(path.join(dir, n), {throwIfNoEntry:false});
           return st && !st.isSymbolicLink();
@@ -1598,27 +1740,36 @@ function previewSync(targetNames) {
         SHELL_MARKER_FILE,status!=='aligned',false);
       if(target.skillsManifestFile&&!Array.isArray(readJsonStrictOrInit(target.skillsManifestFile,{entries:[]}).entries))
         throw Error('清单异常');
-    } catch (_) {plan.blocked=true;plan.review='请核对同名实体、清单和联接';}
+    } catch (err) {plan.blocked=true;plan.review=err.review||'请核对同名实体、清单和联接';}
     targets[key] = plan;
   }
   return {dryRun:true, scope:'托管名称差异及 MCP 内容状态。occupied 表示同名实体，含托管外壳。', targets};
 }
 
 function main() {
+  let options;
+  try { options = parseArgs(); }
+  catch (e) {
+    if (!process.argv.includes('--hook')) throw e;
+    logError(new Error('配置读取失败，停止自动同步'),'HOOK_CONFIG');
+    process.stdout.write('{}\n');
+    return;
+  }
   const {
-    targetNames,
+    targetNames,grouped,
     cleanLegacy,
     hookMode,
     doctorMode,
     uninstallMode,
     restoreBackup,
     versionMode,
-  } = parseArgs();
+  } = options;
+  if (hookMode && !targetNames.length) { process.stdout.write('{}\n'); return; }
 
   if (process.argv.includes('--dry-run')) {
     if (uninstallMode || restoreBackup || cleanLegacy || hookMode || doctorMode || versionMode)
       throw Error('预览仅支持常规同步与 --target');
-    console.log(JSON.stringify(previewSync(targetNames), null, 2));
+    console.log(JSON.stringify(previewSync(targetNames,grouped), null, 2));
     return;
   }
   if (versionMode) {
@@ -1640,6 +1791,9 @@ function main() {
     const run=()=>{
       const state=readJsonStrictOrInit(STATE_FILE,{});
       return tx.rollback(HOME,args[1],TARGETS,state,args.length===3,(key,value)=>{
+        if(value?.manifestSource && Array.isArray(value.skills)) {
+          rebuildFilteredViewIfMissing(value.manifestSource, value.skills);
+        }
         if(value==null) delete state[key];else state[key]=value;
         writeJsonAtomic(STATE_FILE,state);
       });
@@ -1650,14 +1804,19 @@ function main() {
   try {
     withFileLock(LOCK_FILE, () => {
       const state = readStateJsonStrict(STATE_FILE, {});
-
+      const history=tx.history(HOME);
       for(const key of new Set(targetNames)){
         const prior=state[key],prev=prior||{skills:[],plugins:[],mcp:[]};
+        // 卸载后只有手工点名单端同步才重新接入，旧 Hook 和分组同步均不能复装。
+        if (prior?.paused && (hookMode || grouped || uninstallMode)) {
+          report[key]={paused:true,skipped:true};
+          continue;
+        }
         let batch,committed=false;
         try {
           if(!Object.hasOwn(TARGETS,key))throw Error('未知客户端');
           const target=TARGETS[key];
-          if(tx.history(HOME).some(b=>b.key===key&&['pending','needs-review'].includes(b.status)))
+          if(history.some(b=>b.key===key&&['pending','needs-review'].includes(b.status)))
             throw Error('上次同步未完成');
           const selected=uninstallMode?{sharedSkills:[],sharedPlugins:[],sharedServers:{}}:distribution(key);
           const comparison=mcpPlan(target,selected.sharedServers,prev);
@@ -1684,10 +1843,12 @@ function main() {
           batch=tx.begin(HOME,key,target,paths,prior,uninstallMode?'uninstall':'sync');
           let next=null;
           if(uninstallMode){
-            report[key]=uninstallTarget(key,target,prior,restoreBackup);
+            report[key]=prior ? uninstallTarget(key,target,prior,restoreBackup) : {skipped:true};
+            next={paused:true,skills:[],plugins:[],mcp:[]};
           }else{
             const {sharedSkills, sharedPlugins, sharedServers} = selected;
-            const source = target.skillsManifestFile ? manifestSource(selected,prev,target) : SHARED_SKILL_DIR;
+            const manifestInfo = target.skillsManifestFile ? manifestSource(selected,prev,target) : { source: SHARED_SKILL_DIR, fingerprint: undefined };
+            const source = manifestInfo.source;
             const skillRes = target.skillsManifestFile
               ? syncManifestCollection({
                   sourceRoot: source,
@@ -1749,6 +1910,7 @@ function main() {
               mcpDigest: comparison.conflict || (mcpRes.files && !mcpRes.files.length)
                 ? prev.mcpDigest : comparison.desired,
               manifestSource: target.skillsManifestFile ? source : undefined,
+              manifestFingerprint: target.skillsManifestFile ? manifestInfo.fingerprint : undefined,
               updatedAt: new Date().toISOString(),
             };
 
@@ -1764,18 +1926,19 @@ function main() {
             }
             for(const [dir,names,origin] of [[target.skillsDir,target.skillsManifestFile?[]:next.skills,SHARED_SKILL_DIR],
                 [target.pluginsDir,key==='antigravity'?[]:next.plugins,SHARED_PLUGIN_DIR]]){
-              for(const n of names)if(!sameManifestPath(fs.readlinkSync(path.join(dir,n)),path.join(origin,n)))throw Error('联接校验失败');
+              for(const n of names)if(!tx.exactLink(path.join(dir,n),path.join(origin,n)))throw Error('联接校验失败');
             }
             if(prior&&digest({...next,updatedAt:null})===digest({...prior,updatedAt:null}))next=prior;
           }
           if(next)state[key]=next;else delete state[key];
           if(next!==(prior??null)){writeJsonAtomic(STATE_FILE,state);committed=true;}
           report[key].batch=batch.finish(next);
+          if(target.skillsManifestFile) cleanupStaleFilteredSkills(state);
         }catch(err){
           if(prior)state[key]=prior;else delete state[key];
           if(committed)writeJsonAtomic(STATE_FILE,state);
           if(batch)batch.abort();
-          report[key]={error:batch?'同步失败，已撤销':'预检未通过',reason:err.code||'请核对同名实体与配置'};
+          report[key]={error:batch?'同步失败，已撤销':'预检未通过',reason:err.review||err.code||'请核对同名实体与配置'};
           if(hookMode)logError(new Error(report[key].error),key);
           else console.error(report[key].error);
         }
@@ -1783,7 +1946,8 @@ function main() {
     });
   } catch (err) {
     if (hookMode) {
-      logError(err, 'HOOK_MAIN');
+      // 并发子代理同时触发 SessionStart 抢锁超时，说明同行进程正在同步，静默退让不刷错误日志。
+      if (err?.code !== 'LOCK_TIMEOUT') logError(err, 'HOOK_MAIN');
     } else {
       throw err;
     }

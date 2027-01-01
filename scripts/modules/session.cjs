@@ -2,7 +2,7 @@
 'use strict';
 
 /**
- * 跨 Agent 统一共享项目与会话增量同步引擎（v3.4）
+ * 跨 Agent 统一共享项目与会话增量同步引擎（v3.5.5）
  * 架构核心：
  *   - 有项目的会话 -> <HUB_ROOT>\Project\<项目名>\<会话名>\{context, output, temp}（多 AI 共用同一项目，纯标题不加前缀）
  *   - 无项目的散聊 -> <HUB_ROOT>\Project\<客户端名>\<会话名>\{context, output, temp}
@@ -19,13 +19,13 @@
  */
 
 const fs = require('fs');
-const { ensureDir, isSymlinkOrJunction, readJsonSafe, sleepSync, writeJsonAtomic, normalizeAgentKeyAlias, withFileLock: lock } = require('../core/common.cjs');
+const { readAgentConfig, retentionDays, fileIdentity, samePath, ensureDir, isSymlinkOrJunction, readJsonSafe, sleepSync, writeJsonAtomic, normalizeAgentKeyAlias, withFileLock: lock } = require('../core/common.cjs');
 const path = require('path');
 const os = require('os');
 const zlib = require('zlib');
 
 const events=require('../core/events.cjs');
-const SCRIPT_VERSION = '3.5.0';
+const SCRIPT_VERSION = '3.5.5';
 
 // ===================== 配置加载与多端身份解析 =====================
 
@@ -49,17 +49,7 @@ function loadAwoConfig() {
     path.join(__dirname, 'awo-config.json'),
   ].filter(Boolean);
 
-  let fileCfg = {};
-  for (const p of cfgCandidates) {
-    try {
-      if (fs.existsSync(p)) {
-        fileCfg = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
-        break;
-      }
-    } catch (_) {
-      // ignore broken optional config and use safe defaults
-    }
-  }
+  const fileCfg = readAgentConfig(cfgCandidates);
 
   const projectRoot = envRoot || fileCfg.projectRoot || path.join((path.basename(__dirname) === '_tools' ? path.resolve(__dirname, '../..') : path.join(require('node:os').homedir(), 'AgentHub')), 'Project');
   const agentBuckets = { ...DEFAULT_AGENT_BUCKETS, ...(fileCfg.agentBuckets || {}) };
@@ -67,15 +57,16 @@ function loadAwoConfig() {
     ...DEFAULT_RESERVED_DIRS,
     ...(Array.isArray(fileCfg.reservedDirs) ? fileCfg.reservedDirs : []),
   ]);
-  const deletedRetentionDays = Number(
-    process.env.AWO_DELETED_RETENTION_DAYS || fileCfg.deletedRetentionDays || 7
-  );
+  const deletedRetentionDays = retentionDays(fileCfg);
 
   return {
     projectRoot,
     agentBuckets,
     reservedDirs,
     deletedRetentionDays,
+    backgroundMaintenance: fileCfg.backgroundMaintenance === true,
+    enabledAgents: Array.isArray(fileCfg.enabledAgents) ? fileCfg.enabledAgents.map(normalizeAgentKeyAlias) : null,
+    invalidConfig:!!fileCfg.invalidConfig,
     agentsMeta: fileCfg.agents || {},
   };
 }
@@ -158,6 +149,9 @@ function buildRuntimeContext(explicitAgentKey) {
     agentName: agentDisplayName,
     bucketDirName,
     projectRoot: baseCfg.projectRoot,
+    backgroundMaintenance: baseCfg.backgroundMaintenance,
+    invalidConfig:baseCfg.invalidConfig,
+    enabled: rawKey===agentKey && (!baseCfg.enabledAgents || baseCfg.enabledAgents.includes(agentKey)),
     reservedDirs: baseCfg.reservedDirs,
     reservedLowerSet,
     agentBuckets: baseCfg.agentBuckets,
@@ -183,7 +177,7 @@ function buildRuntimeContext(explicitAgentKey) {
     ]),
     maxLogBytes: 1024 * 1024,
     maxLogBackups: 3,
-    lockMaxWaitMs: 1800,
+    lockMaxWaitMs: Number(process.env.AWO_LOCK_WAIT_MS) || 6000,
     lockRetryIntervalMs: 60,
     lockStaleMs: 10000,
   };
@@ -318,10 +312,24 @@ function withFileLock(lockPath, fn, ctx = CONFIG) {
 
 // ===================== 增量文件复制与安全归档 =====================
 
-function copyFileIfChanged(src, dest) {
+const SCRATCH_SKIP_DIRS = new Set(['.git', 'node_modules', '.venv', 'venv', '__pycache__', '.cache']);
+const SCRATCH_SKIP_EXTS = new Set(['.zip', '.7z', '.rar', '.tar', '.gz', '.bz2', '.xz', '.exe', '.msi', '.iso', '.dmg']);
+const SCRATCH_MAX_FILE_BYTES = 20 * 1024 * 1024;
+const TRANSIENT_FS_ERRORS = new Set(['EBUSY', 'EPERM', 'ENOENT', 'EACCES']);
+
+function copyFileIfChanged(src, dest, opts = {}) {
   if (!src || !fs.existsSync(src)) return false;
-  const srcStat = fs.statSync(src);
+  if (isSymlinkOrJunction(src) || isSymlinkOrJunction(dest) || isSymlinkOrJunction(path.dirname(dest)))
+    throw Error('附件路径含联接');
+  let srcStat;
+  try {
+    srcStat = fs.statSync(src);
+  } catch (err) {
+    if (opts.bestEffort && TRANSIENT_FS_ERRORS.has(err?.code)) return false;
+    throw err;
+  }
   if (!srcStat.isFile()) return false;
+  if (opts.maxFileBytes && srcStat.size > opts.maxFileBytes) return false;
   if (fs.existsSync(dest)) {
     try {
       const destStat = fs.statSync(dest);
@@ -331,7 +339,12 @@ function copyFileIfChanged(src, dest) {
     } catch (_) {}
   }
   ensureDir(path.dirname(dest));
-  fs.copyFileSync(src, dest);
+  try {
+    fs.copyFileSync(src, dest);
+  } catch (err) {
+    if (opts.bestEffort && TRANSIENT_FS_ERRORS.has(err?.code)) return false;
+    throw err;
+  }
   try {
     fs.utimesSync(dest, srcStat.atime, srcStat.mtime);
   } catch (_) {}
@@ -361,17 +374,28 @@ function mergeMissing(src, dest, conflicts) {
   return true;
 }
 
-function syncDirIncremental(srcDir, destDir, copyFn = copyFileIfChanged) {
+function syncDirIncremental(srcDir, destDir, copyFn = copyFileIfChanged, opts = {}) {
   if (!srcDir || !fs.existsSync(srcDir)) return 0;
+  if (isSymlinkOrJunction(srcDir) || isSymlinkOrJunction(destDir) || isSymlinkOrJunction(path.dirname(destDir)))
+    throw Error('同步目录为联接');
+  let entries;
+  try {
+    entries = fs.readdirSync(srcDir, { withFileTypes: true });
+  } catch (err) {
+    if (opts.bestEffort && TRANSIENT_FS_ERRORS.has(err?.code)) return 0;
+    throw err;
+  }
   let copied = 0;
-  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+  for (const entry of entries) {
     const srcPath = path.join(srcDir, entry.name);
     if (isSymlinkOrJunction(srcPath)) continue;
+    if (entry.isDirectory() && opts.skipDirs && opts.skipDirs.has(entry.name.toLowerCase())) continue;
+    if (entry.isFile() && opts.skipExts && opts.skipExts.has(path.extname(entry.name).toLowerCase())) continue;
     const destPath = path.join(destDir, entry.name);
     if (fs.lstatSync(destPath, {throwIfNoEntry:false})?.isSymbolicLink()) throw Error('目标为联接，停止同步');
     if (entry.isDirectory()) {
-      copied += syncDirIncremental(srcPath, destPath, copyFn);
-    } else if (entry.isFile() && copyFn(srcPath, destPath)) {
+      copied += syncDirIncremental(srcPath, destPath, copyFn, opts);
+    } else if (entry.isFile() && copyFn(srcPath, destPath, opts)) {
       copied++;
     }
   }
@@ -400,7 +424,7 @@ function moveDirToArchive(targetDir, destParentDir, prefixTag = 'dup') {
 
 // ===================== 标题读取、子代理识别与纯标题命名清洗 =====================
 
-function withReadOnlySqliteCopy(dbPath, queryFn) {
+function withReadOnlySqliteCopy(dbPath, queryFn, propagate = false) {
   if (!dbPath || !fs.existsSync(dbPath)) return null;
   let DatabaseSync;
   try {
@@ -408,6 +432,7 @@ function withReadOnlySqliteCopy(dbPath, queryFn) {
   } catch (_) {
     return null;
   }
+  let entered=false;
   const tmpBase = path.join(
     os.tmpdir(),
     `awo-ro-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.sqlite`
@@ -421,11 +446,13 @@ function withReadOnlySqliteCopy(dbPath, queryFn) {
     }
     const db = new DatabaseSync(tmpBase, { readOnly: true });
     try {
+      entered=true;
       return queryFn(db);
     } finally {
       db.close();
     }
-  } catch (_) {
+  } catch (err) {
+    if (entered && propagate) throw err;
     return null;
   } finally {
     for (const ext of ['', '-wal', '-shm']) {
@@ -517,6 +544,23 @@ function collectSubagentIdsFromBrain(brainRoot) {
   return subIds;
 }
 
+function lookupCodexIndexTitle(sessionId, ctx = CONFIG) {
+  if (!sessionId) return '';
+  const idxPath = path.join(ctx.codexHome, 'session_index.jsonl');
+  if (!fs.existsSync(idxPath)) return '';
+  let found = '';
+  try {
+    for (const line of fs.readFileSync(idxPath, 'utf8').split(/\r?\n/)) {
+      if (!line.trim() || !line.includes(sessionId)) continue;
+      const obj = JSON.parse(line);
+      if (obj && obj.id === sessionId && typeof obj.thread_name === 'string' && obj.thread_name.trim()) {
+        found = obj.thread_name.trim();
+      }
+    }
+  } catch (_) {}
+  return found;
+}
+
 function loadCodexSessionMetaMap(ctx = CONFIG) {
   const map = new Map();
   const idxPath = path.join(ctx.codexHome, 'session_index.jsonl');
@@ -526,10 +570,12 @@ function loadCodexSessionMetaMap(ctx = CONFIG) {
         if (!line.trim()) continue;
         const obj = JSON.parse(line);
         if (obj && obj.id) {
+          const prev = map.get(obj.id) || { title: '', cwd: '', rolloutPath: '' };
+          const nextName = typeof obj.thread_name === 'string' ? obj.thread_name.trim() : '';
           map.set(obj.id, {
-            title: typeof obj.thread_name === 'string' ? obj.thread_name.trim() : '',
-            cwd: '',
-            rolloutPath: '',
+            title: nextName || prev.title,
+            cwd: prev.cwd,
+            rolloutPath: prev.rolloutPath,
           });
         }
       }
@@ -544,8 +590,9 @@ function loadCodexSessionMetaMap(ctx = CONFIG) {
       if (!r || !r.id) continue;
       const prev = map.get(r.id) || { title: '', cwd: '', rolloutPath: '' };
       const cleanCwd = typeof r.cwd === 'string' ? r.cwd.replace(/^\\\\\?\\/, '') : '';
+      // session_index.jsonl 保存用户/AI 改名后的中文短标题，优先于 state_5.sqlite 原始首句。
       map.set(r.id, {
-        title: (typeof r.title === 'string' && r.title.trim()) || prev.title || '',
+        title: prev.title || (typeof r.title === 'string' && r.title.trim()) || '',
         cwd: cleanCwd || prev.cwd,
         rolloutPath: r.rollout_path || prev.rolloutPath,
         firstUserMessage: r.first_user_message || '',
@@ -555,21 +602,36 @@ function loadCodexSessionMetaMap(ctx = CONFIG) {
   return map;
 }
 
+// 快照仅在单次同步期间有效。失败时绝不重放已进入的写入过程。
+function withCodexSnapshot(ctx,fn) {
+  if (ctx.agentKey!=='codex') return fn(ctx);
+  const file=path.join(ctx.codexHome,'state_5.sqlite');
+  const result=withReadOnlySqliteCopy(file,db=>({value:fn({...ctx,codexSnapshot:{file,db}})}),true);
+  return result ? result.value : fn(ctx);
+}
+function codexRead(ctx,fn) {
+  if (!ctx.codexSnapshot) return withReadOnlySqliteCopy(path.join(ctx.codexHome,'state_5.sqlite'),fn);
+  try {return fn(ctx.codexSnapshot.db);} catch (_) {return null;}
+}
+
 function querySingleCodexSummary(sessionId, ctx = CONFIG) {
   if (!sessionId) return null;
-  const sqlitePath = path.join(ctx.codexHome, 'state_5.sqlite');
-  const row = withReadOnlySqliteCopy(sqlitePath, (db) =>
+  const indexTitle = lookupCodexIndexTitle(sessionId, ctx);
+  const row = codexRead(ctx, (db) =>
     db
       .prepare('SELECT id, rollout_path, cwd, title, first_user_message FROM threads WHERE id = ? LIMIT 1')
       .get(sessionId)
   );
   if (row) {
     return {
-      title: typeof row.title === 'string' ? row.title.trim() : '',
+      title: indexTitle || (typeof row.title === 'string' ? row.title.trim() : ''),
       cwd: typeof row.cwd === 'string' ? row.cwd.replace(/^\\\\\?\\/, '') : '',
       rolloutPath: row.rollout_path || '',
       firstUserMessage: row.first_user_message || '',
     };
+  }
+  if (indexTitle) {
+    return { title: indexTitle, cwd: '', rolloutPath: '', firstUserMessage: '' };
   }
   return null;
 }
@@ -584,6 +646,13 @@ function cleanPromptForSessionName(raw) {
 
   const reqMatch = s.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i);
   if (reqMatch) s = reqMatch[1];
+
+  const myReqMatch = s.match(/#?\s*Files mentioned by the user[\s\S]*?##\s*My request:\s*([\s\S]*)$/i);
+  if (myReqMatch) {
+    s = myReqMatch[1];
+  } else if (/^\s*#?\s*Files mentioned by the user\b/i.test(s)) {
+    s = s.replace(/^\s*#?\s*Files mentioned by the user[\s\S]*$/i, ' ');
+  }
 
   s = s.replace(/<(?:ADDITIONAL_METADATA|SYSTEM_MESSAGE|environment_context)[\s\S]*$/i, ' ');
   s = s.replace(/<[^>]{1,120}>/g, ' ');
@@ -703,10 +772,10 @@ function extractPlainText(content) {
   return '';
 }
 
-function readTranscriptLines(transcriptPath) {
+function readTranscriptLines(transcriptPath, bytes) {
   if (!transcriptPath || !fs.existsSync(transcriptPath)) return [];
   if (transcriptPath.endsWith('.zstd') && typeof zlib.zstdDecompressSync === 'function') {
-    const buf = fs.readFileSync(transcriptPath);
+    const buf = bytes || fs.readFileSync(transcriptPath);
     const magic = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
     const offsets = [];
     let idx = 0;
@@ -732,10 +801,10 @@ function readTranscriptLines(transcriptPath) {
     }
     return out.split(/\r?\n/);
   }
-  return fs.readFileSync(transcriptPath, 'utf8').split(/\r?\n/);
+  return (bytes ? bytes.toString('utf8') : fs.readFileSync(transcriptPath, 'utf8')).split(/\r?\n/);
 }
 
-function parseTranscript(transcriptPath) {
+function parseTranscript(transcriptPath,bytes) {
   const result = {
     sessionId: '',
     cwd: '',
@@ -754,16 +823,25 @@ function parseTranscript(transcriptPath) {
   let sawAgyStep = false;
   let sawAgyExplicitUser = false;
 
-  const lines = readTranscriptLines(transcriptPath);
+  const lines = readTranscriptLines(transcriptPath,bytes);
   for (const line of lines) {
     if (!line.trim()) continue;
     let obj;
     try {
       obj = JSON.parse(line);
+      if (!obj || typeof obj!=='object' || Array.isArray(obj)) throw Error('日志结构异常');
     } catch (_) {
+      result.incomplete=true;
       continue;
     }
-
+    // 只核实明确的会话字段，工具调用和消息的普通 id 不能当会话 ID。
+    const sid=obj.conversationId || obj.session_id || obj.sessionId ||
+      (obj.type==='session' && obj.id) ||
+      (obj.type==='session_meta' && (obj.payload?.session_id || obj.payload?.id));
+    if (typeof sid==='string' && sid) {
+      if(result.explicitId && result.explicitId!==sid) result.mixedIds=true;
+      result.explicitId ||= sid;
+    }
     const rawTs =
       obj.created_at ||
       obj.timestamp ||
@@ -912,10 +990,10 @@ function normalizePath(p) {
   return path.resolve(p.replace(/^\\\\\?\\/, '')).replace(/[\\/]+$/, '');
 }
 
-function listUserOutputRelativeFiles(sessionDir) {
+function listUserOutputRelativeFiles(sessionDir, subdirs = null) {
   const outDir = path.join(sessionDir, 'output');
   const relFiles = [];
-  if (!fs.existsSync(outDir)) return relFiles;
+  if (!fs.lstatSync(outDir,{throwIfNoEntry:false})?.isDirectory()) return relFiles;
   const stack = [outDir];
   while (stack.length > 0) {
     const cur = stack.pop();
@@ -923,8 +1001,10 @@ function listUserOutputRelativeFiles(sessionDir) {
       if (isSymlinkOrJunction(path.join(cur, entry.name))) continue;
       if (cur === outDir && entry.name === 'artifacts') continue;
       const full = path.join(cur, entry.name);
-      if (entry.isDirectory()) stack.push(full);
-      else if (entry.isFile()) {
+      if (entry.isDirectory()) {
+        subdirs?.push(path.relative(outDir, full).split(path.sep).join('/'));
+        stack.push(full);
+      } else if (entry.isFile()) {
         relFiles.push(path.relative(outDir, full).replace(/\\/g, '/'));
       }
     }
@@ -951,7 +1031,7 @@ function isSharedProjectDirName(dirName, ctx = CONFIG) {
  * v3.0 核心路由分流算法：
  * 1. 工作区位于 <HUB_ROOT>\Project\<X>(\...)：
  *    - 若 <X> 是共享项目名 -> 归入共享项目 <HUB_ROOT>\Project\<X>（isSharedProject = true）
- *    - 若 <X> 是某客户端散聊桶名（如 Antigravity\示例项目 过渡联接或直接打开桶）：
+ *    - 若 <X> 是某客户端散聊桶名（如 Antigravity\DemoProject 过渡联接或直接打开桶）：
  *      - 若存在二级路径 <X>\<Y>，且顶层 <HUB_ROOT>\Project\<Y> 是真实存在的共享项目目录（过渡期兼容旧窗口打开的 Junction 路径！） -> 自动路由到顶层共享项目 <Y>！
  *      - 否则归入当前客户端散聊桶 <HUB_ROOT>\Project\<ctx.bucketDirName>（isSharedProject = false）
  * 2. 其他情况（无工作区，或工作区在 <HUB_ROOT>\Project\ 之外） -> 归入当前客户端散聊桶
@@ -976,7 +1056,10 @@ function resolveProjectOrBucket(workspacePaths, ctx = CONFIG) {
         // 过渡期无缝兼容：如果旧窗口仍打开着 Antigravity\<项目名>（Junction），而顶层 Project\<项目名> 已存在且为共享项目，直接归入顶层共享项目！
         if (parts.length >= 2 && isSharedProjectDirName(parts[1], ctx)) {
           const promotedTopProj = path.join(ctx.projectRoot, parts[1]);
-          if (fs.existsSync(promotedTopProj) && !isSymlinkOrJunction(promotedTopProj)) {
+          const legacy = path.join(ctx.projectRoot,topSeg,parts[1]);
+          if (fs.lstatSync(promotedTopProj,{throwIfNoEntry:false})?.isDirectory() &&
+              !isSymlinkOrJunction(path.dirname(legacy)) && isSymlinkOrJunction(legacy) &&
+              samePath(path.resolve(path.dirname(legacy),fs.readlinkSync(legacy)),promotedTopProj)) {
             return {
               parentDir: promotedTopProj,
               containerName: parts[1],
@@ -1000,7 +1083,8 @@ function resolveProjectOrBucket(workspacePaths, ctx = CONFIG) {
       if (parts.length >= 2) {
         const candidateSession = path.join(projectDir, parts[1]);
         if (
-          !isSymlinkOrJunction(candidateSession) &&
+          !isSymlinkOrJunction(projectDir) && !isSymlinkOrJunction(candidateSession) &&
+          !isSymlinkOrJunction(path.join(candidateSession,'context')) &&
           fs.existsSync(path.join(candidateSession, 'context', '元数据.json'))
         ) {
           return {
@@ -1032,13 +1116,33 @@ function resolveProjectOrBucket(workspacePaths, ctx = CONFIG) {
   };
 }
 
+// 所有命中路径都要同时核对桶、客户端和会话 ID，不能仅凭同名目录或旧映射认领。
+function validSessionTarget(dir,id,ctx) {
+  if (typeof dir !== 'string' || !path.isAbsolute(dir)) return false;
+  const parent = path.dirname(dir), container = path.basename(parent);
+  if (!samePath(path.dirname(parent),ctx.projectRoot) ||
+      !(container === ctx.bucketDirName || isSharedProjectDirName(container,ctx)) ||
+      !safeSegment(path.basename(dir)) || container.startsWith('.')) return false;
+  for (const d of [parent,dir,path.join(dir,'context')])
+    if (!fs.lstatSync(d,{throwIfNoEntry:false})?.isDirectory()) return false;
+  return sessionOwner(dir,id,ctx);
+}
+
+function projectHistory(ctx) {
+  const file = path.join(ctx.toolsDir,'project-registry.json');
+  if (!fs.existsSync(file)) return {};
+  if (!fs.lstatSync(file).isFile()) throw Error('项目登记文件类型异常');
+  return JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,'')).lifecycle || {};
+}
+
 function findAllSessionsByMetadata(conversationId, ctx = CONFIG) {
   const matches = [];
   if (!fs.existsSync(ctx.projectRoot)) return matches;
   for (const pEntry of fs.readdirSync(ctx.projectRoot, { withFileTypes: true })) {
     if (!pEntry.isDirectory()) continue;
     const pLower = pEntry.name.toLowerCase();
-    if (ctx.reservedLowerSet.has(pLower)) continue;
+    if (ctx.reservedLowerSet.has(pLower) ||
+        (ctx.bucketNamesLowerMap.has(pLower) && pEntry.name !== ctx.bucketDirName)) continue;
     const pPath = path.join(ctx.projectRoot, pEntry.name);
     if (isSymlinkOrJunction(pPath)) continue;
 
@@ -1052,9 +1156,7 @@ function findAllSessionsByMetadata(conversationId, ctx = CONFIG) {
       if (!sEntry.isDirectory()) continue;
       const sessionDir = path.join(pPath, sEntry.name);
       if (isSymlinkOrJunction(sessionDir)) continue;
-      const meta = readJsonSafe(path.join(sessionDir, 'context', '元数据.json'), null);
-      const metaId = meta && (meta.conversationId || meta.id || meta.threadId);
-      if (metaId === conversationId) {
+      if (validSessionTarget(sessionDir,conversationId,ctx)) {
         matches.push({
           sessionDir,
           containerName: pEntry.name,
@@ -1107,29 +1209,13 @@ function resolveSessionTarget(
   options = {},
   ctx = CONFIG
 ) {
-  const sessionMap = readStateJsonStrict(ctx.mapFile, {}, ctx);
+  const sessionMap = Object.assign(Object.create(null),readStateJsonStrict(ctx.mapFile, {}, ctx));
   const mappedPath = sessionMap[conversationId];
 
-  // O(1) 快速命中（跳过 Junction）
-  if (
-    !options.forceScanDuplicates &&
-    mappedPath &&
-    fs.existsSync(mappedPath) &&
-    !isSymlinkOrJunction(mappedPath)
-  ) {
-    const mappedMeta = readJsonSafe(path.join(mappedPath, 'context', '元数据.json'), null);
-    const mappedId =
-      mappedMeta && (mappedMeta.conversationId || mappedMeta.id || mappedMeta.threadId);
-    if (!mappedMeta || mappedId === conversationId) {
-      const parts = path.relative(ctx.projectRoot, mappedPath).split(/[\\/]+/).filter(Boolean);
-      const containerName = parts[0] || ctx.bucketDirName;
-      return {
-        sessionDir: mappedPath,
-        containerName,
-        isSharedProject: isSharedProjectDirName(containerName, ctx),
-        sessionName: parts[1] || path.basename(mappedPath),
-      };
-    }
+  if (!options.forceScanDuplicates && validSessionTarget(mappedPath,conversationId,ctx)) {
+    const containerName = path.basename(path.dirname(mappedPath));
+    return {sessionDir:mappedPath,containerName,isSharedProject:isSharedProjectDirName(containerName,ctx),
+      sessionName:path.basename(mappedPath)};
   }
 
   // 慢速路径：扫描各共享项目与散聊桶中的 元数据.json
@@ -1149,26 +1235,36 @@ function resolveSessionTarget(
   }
 
   const route = resolveProjectOrBucket(workspacePaths, ctx);
-  if (route.directSessionDir) {
-    const existingMeta = readJsonSafe(
-      path.join(route.directSessionDir, 'context', '元数据.json'),
-      null
-    );
-    if (!existingMeta || existingMeta.conversationId === conversationId) {
-      sessionMap[conversationId] = route.directSessionDir;
-      writeJsonAtomic(ctx.mapFile, sessionMap);
-      return {
-        sessionDir: route.directSessionDir,
-        containerName: route.containerName,
-        isSharedProject: route.isSharedProject,
-        sessionName: route.directSessionName,
-      };
-    }
+  // 旧映射失效时不把旧窗口的对话写进同路径新工程。真实恢复会先命中上方的原元数据。
+  if (mappedPath) {
+    if (typeof mappedPath==='string' && fs.lstatSync(mappedPath,{throwIfNoEntry:false})?.isDirectory())
+      return {skipped:true,reason:'ownership-unverified'};
+    return null;
+  }
+  // 归档已保留原副本时，延迟到达的旧窗口不能占用恢复路径。
+  if (fs.existsSync(ctx.deletedArchiveDir) && sessionBin(ctx).items.some(x=>x.conversationId===conversationId))
+    return {skipped:true,reason:'archived-session'};
+  if (route.isSharedProject) {
+    const previous = projectHistory(ctx)[route.containerName.toLowerCase()];
+    // 导入的外部对话可能早于项目创建；只有原始工作区相符或正在批量导入时才按时间拦截。
+    const original = options.originalCwd && resolveProjectOrBucket([options.originalCwd],ctx);
+    if (previous && previous.action !== 'restored' && Date.parse(createdAt) <= previous.at &&
+        (options.forceScanDuplicates || samePath(original?.parentDir,route.parentDir))) return null;
+  }
+  if (route.directSessionDir && validSessionTarget(route.directSessionDir,conversationId,ctx)) {
+    sessionMap[conversationId] = route.directSessionDir;
+    writeJsonAtomic(ctx.mapFile,sessionMap);
+    return {sessionDir:route.directSessionDir,containerName:route.containerName,
+      isSharedProject:true,sessionName:route.directSessionName};
   }
 
+  // 已归档或已从磁盘移除的工作区可能仍收到旧窗口 Hook，禁止据此重建项目。
+  if (route.isSharedProject && !fs.lstatSync(route.parentDir,{throwIfNoEntry:false})?.isDirectory())
+    return null;
+  if (isSymlinkOrJunction(route.parentDir)) return null;
   ensureDir(route.parentDir);
 
-  const shortId = String(conversationId || 'unknown').slice(0, 8);
+  const shortId = String(conversationId || 'unknown').slice(0,8).replace(/[^a-zA-Z0-9_-]/g,'_');
   const dateTag = String(createdAt || new Date().toISOString())
     .slice(0, 10)
     .replace(/[^0-9]/g, '')
@@ -1181,10 +1277,7 @@ function resolveSessionTarget(
 
   // 跨端防撞名与源码目录保护：若同名文件夹已存在（可能是另一 AI 建的会话，或是项目内的源码文件夹如 src），自动追加后缀绝不覆盖！
   if (fs.existsSync(sessionDir) || isSymlinkOrJunction(sessionDir)) {
-    const existingMeta = !isSymlinkOrJunction(sessionDir)
-      ? readJsonSafe(path.join(sessionDir, 'context', '元数据.json'), null)
-      : null;
-    if (!existingMeta || existingMeta.conversationId !== conversationId) {
+    if (!validSessionTarget(sessionDir,conversationId,ctx)) {
       sessionName = `${sessionName}_${dateTag}_${shortId}`;
       sessionDir = path.join(route.parentDir, sessionName);
       let seq = 2;
@@ -1195,9 +1288,11 @@ function resolveSessionTarget(
     }
   }
 
-  sessionMap[conversationId] = sessionDir;
-  writeJsonAtomic(ctx.mapFile, sessionMap);
   return {
+    commitMapping() {
+      sessionMap[conversationId]=sessionDir;
+      writeJsonAtomic(ctx.mapFile,sessionMap);
+    },
     sessionDir,
     containerName: route.containerName,
     isSharedProject: route.isSharedProject,
@@ -1205,29 +1300,63 @@ function resolveSessionTarget(
   };
 }
 
-/**
- * 自动刷新共享项目根目录下的《项目索引.json》，并在《协作日志.md》缺失时初始化表头（绝不覆写已有正文）
- */
-function refreshSharedProjectIndex(projectDir, projectName) {
+function outputsUnchanged(dir, subdirs, since) {
+  // 先检查父目录再检查子目录。目录结构发生变化或出现联接时重新扫描。
+  const known = new Set();
+  for (const rel of ['', ...subdirs]) {
+    if (typeof rel !== 'string' || /[\\:]/.test(rel)) return false;
+    const parts = rel.split('/');
+    if (rel && (parts.some(x=>!x || x==='.' || x==='..') ||
+        !known.has(parts.slice(0,-1).join('/')))) return false;
+    const st = fs.lstatSync(path.join(dir,'output',rel),{throwIfNoEntry:false});
+    if (!st?.isDirectory() || st.mtimeMs >= since) return false;
+    known.add(rel);
+  }
+  return true;
+}
+
+function refreshSharedProjectIndex(projectDir, projectName, activeSession = null, scan = null) {
   if (!projectDir || !fs.existsSync(projectDir) || isSymlinkOrJunction(projectDir)) return null;
 
+  // 普通会话只重扫当前成果和有变化的目录。手动刷新、恢复和删除保留全量路径。
+  const indexPath = path.join(projectDir, '项目索引.json');
+  const indexStat = activeSession ? fs.lstatSync(indexPath,{throwIfNoEntry:false}) : null;
+  const old = indexStat?.isFile() ? readJsonSafe(indexPath,null) : null;
+  const cached = new Map();
+  if (old?.schemaVersion === '3.0.0' && old.projectName === projectName &&
+      Array.isArray(old.sessions) && old.sessions.length === old.totalSessions) {
+    for (const row of old.sessions) {
+      if (row?.conversationId && Array.isArray(row.outputDirs) && Array.isArray(row.outputFiles) &&
+          row.outputFiles.every(file => typeof file === 'string' && file.startsWith(row.sessionName + '/output/')))
+        cached.set(row.sessionName,row);
+    }
+  }
   const sessions = [];
   const agentsSet = new Set();
+  const indexed=[];
 
   for (const entry of fs.readdirSync(projectDir, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
     const sDir = path.join(projectDir, entry.name);
     if (isSymlinkOrJunction(sDir)) continue;
-    const metaPath = path.join(sDir, 'context', '元数据.json');
-    if (!fs.existsSync(metaPath)) continue;
+    const context = path.join(sDir, 'context');
+    if (!fs.lstatSync(context,{throwIfNoEntry:false})?.isDirectory()) continue;
+    const metaPath = path.join(context,'元数据.json');
+    if (!fs.lstatSync(metaPath,{throwIfNoEntry:false})?.isFile()) continue;
     const meta = readJsonSafe(metaPath, null);
     if (!meta) continue;
 
+    if (scan) indexed.push([sDir,meta]);
     const agentLabel = meta.agent || 'Unknown';
     agentsSet.add(agentLabel);
-    const outputFiles = listUserOutputRelativeFiles(sDir).map(
-      (rel) => `${entry.name}/output/${rel}`
-    );
+    const previous = cached.get(entry.name);
+    const reusable = previous && entry.name !== activeSession &&
+      previous.conversationId === (meta.conversationId || meta.id) &&
+      previous.updatedAt === meta.updatedAt;
+    const reuse = reusable && outputsUnchanged(sDir,previous.outputDirs,indexStat.mtimeMs);
+    const outputDirs = reuse ? previous.outputDirs : [];
+    const outputFiles = reuse ? previous.outputFiles
+      : listUserOutputRelativeFiles(sDir,outputDirs).map(rel => entry.name + '/output/' + rel);
 
     sessions.push({
       sessionName: entry.name,
@@ -1239,6 +1368,7 @@ function refreshSharedProjectIndex(projectDir, projectName) {
       updatedAt: meta.updatedAt || '',
       turnCount: Number(meta.turnCount || 0),
       outputFiles,
+      outputDirs,
     });
   }
 
@@ -1253,6 +1383,7 @@ function refreshSharedProjectIndex(projectDir, projectName) {
     sessions,
   };
 
+  if (scan) scan.set(projectDir,indexed);
   writeJsonAtomic(path.join(projectDir, '项目索引.json'), indexData, { skipBackup: true });
 
   const collabLogPath = path.join(projectDir, '协作日志.md');
@@ -1305,6 +1436,14 @@ function buildConversationMarkdown(meta, parsed, ctx = CONFIG) {
   return lines.join('\n');
 }
 
+function replaceRecord(file,body) {
+  const stage=file+'.tmp-'+require('node:crypto').randomUUID();
+  try {
+    fs.writeFileSync(stage,body,{flag:'wx'});
+    fs.renameSync(stage,file);
+  } finally {try {fs.unlinkSync(stage);} catch (_) {}}
+}
+
 function syncOneSessionUnlocked(rawPayload, options = {}, ctx = CONFIG) {
   const info = normalizeHookPayload(rawPayload, ctx);
   if (!info.conversationId) return null;
@@ -1337,7 +1476,13 @@ function syncOneSessionUnlocked(rawPayload, options = {}, ctx = CONFIG) {
     return { skipped: true, reason: 'subagent-db', conversationId: info.conversationId };
   }
 
-  const parsed = parseTranscript(info.transcriptPath);
+  if (info.sourceDir && (isSymlinkOrJunction(info.sourceDir) ||
+      isSymlinkOrJunction(path.join(info.sourceDir,'.system_generated')) ||
+      isSymlinkOrJunction(path.join(info.sourceDir,'.system_generated','logs')))) throw Error('原始会话路径含联接');
+  const source=info.transcriptPath;
+  const bytes=source && fs.lstatSync(source,{throwIfNoEntry:false})?.isFile() ? fs.readFileSync(source) : null;
+  const parsed=parseTranscript(source,bytes);
+  const originalTurns=parsed.turns.length;
   if (
     info.lastAssistantMessage &&
     typeof info.lastAssistantMessage === 'string' &&
@@ -1371,24 +1516,53 @@ function syncOneSessionUnlocked(rawPayload, options = {}, ctx = CONFIG) {
     info.title || (externalSummary && externalSummary.title) || parsed.title || '';
   const preferredNameSource = resolvedTitle || parsed.firstUserPrompt || info.lastUserInput;
 
+  const skip=reason=>{
+    if (!options.skipAutoPrune) runLinkedProjectSync(ctx, { silentLockTimeout: Boolean(options.silentLockTimeout) });
+    return {skipped:true,reason,conversationId:info.conversationId};
+  };
+  if (parsed.mixedIds || (parsed.explicitId && parsed.explicitId!==info.conversationId))
+    return skip('transcript-id-mismatch');
+  if (source && (!bytes?.length || parsed.incomplete || !originalTurns))
+    return skip('transcript-incomplete');
   const target = resolveSessionTarget(
     info.conversationId,
     workspacePaths,
     preferredNameSource,
     parsed.createdAt,
-    { forceScanDuplicates: Boolean(options.forceScanDuplicates) },
+    { forceScanDuplicates: Boolean(options.forceScanDuplicates), originalCwd:parsed.cwd },
     ctx
   );
 
+  if (!target) return skip('missing-project');
+  if (target.skipped) return skip(target.reason);
+
+  if (['context','output','temp'].some(n=>isSymlinkOrJunction(path.join(target.sessionDir,n))))
+    throw Error('会话子目录为联接，停止写入');
   const contextDir = path.join(target.sessionDir, 'context');
   const outputDir = path.join(target.sessionDir, 'output');
   const tempDir = path.join(target.sessionDir, 'temp');
+  const metaPath=path.join(contextDir,'元数据.json'),rawFile=path.join(contextDir,'transcript.jsonl');
+  if (info.sourceDir) {
+    for (const d of [path.join(outputDir,'artifacts'),path.join(contextDir,'uploads'),
+        ...['steps','tasks','scratch'].map(n=>path.join(tempDir,n))]) regularDir(d);
+  }
+  const prevMeta=readJsonSafe(metaPath,{});
+  const old=fs.lstatSync(rawFile,{throwIfNoEntry:false});
+  const turns=parsed.turns.filter(t=>t.role==='user').length;
+  const mdPath=path.join(contextDir,'对话记录.md');
+  if (old && !old.isFile() || isSymlinkOrJunction(mdPath)) throw Error('会话记录文件类型异常');
+  if ((!bytes && (old || fs.existsSync(mdPath))) || turns < (prevMeta.turnCount || 0) ||
+      (old && bytes && bytes.length<old.size)) return skip('transcript-regressed');
   ensureDir(contextDir);
   ensureDir(outputDir);
   ensureDir(tempDir);
-
-  // 1. context/
-  copyFileIfChanged(info.transcriptPath, path.join(contextDir, 'transcript.jsonl'));
+  if (target.commitMapping) {
+    // 先写足够找回该会话的归属信息，复制失败也可以按 ID 重试。
+    writeJsonAtomic(metaPath,{agent:ctx.agentName,agentKey:ctx.agentKey,conversationId:info.conversationId},{skipBackup:true});
+    target.commitMapping();
+  }
+  if (bytes && (!old || old.size!==bytes.length || !fs.readFileSync(rawFile).equals(bytes)))
+    replaceRecord(rawFile,bytes);
   if (info.sourceDir) {
     syncDirIncremental(
       path.join(info.sourceDir, '.user_uploaded'),
@@ -1397,13 +1571,14 @@ function syncOneSessionUnlocked(rawPayload, options = {}, ctx = CONFIG) {
   }
 
   const nowIso = new Date().toISOString();
-  const metaPath = path.join(contextDir, '元数据.json');
-  const prevMeta = readJsonSafe(metaPath, {});
+  const normalizedMetaTitle = /^#?\s*Files mentioned by the user\b/i.test(resolvedTitle)
+    ? cleanPromptForSessionName(resolvedTitle)
+    : resolvedTitle;
   const meta = {
     agent: prevMeta.agent || ctx.agentName,
     agentKey: prevMeta.agentKey || ctx.agentKey,
     conversationId: info.conversationId,
-    title: resolvedTitle || prevMeta.title || '',
+    title: normalizedMetaTitle || prevMeta.title || target.sessionName || '',
     projectName: target.containerName,
     isSharedProject: target.isSharedProject,
     sessionName: target.sessionName,
@@ -1424,11 +1599,10 @@ function syncOneSessionUnlocked(rawPayload, options = {}, ctx = CONFIG) {
   }
 
   if (parsed.turns.length > 0) {
-    const mdPath = path.join(contextDir, '对话记录.md');
     const nextMd = buildConversationMarkdown(meta, parsed, ctx);
     const prevMd = fs.existsSync(mdPath) ? fs.readFileSync(mdPath, 'utf8') : '';
     if (prevMd !== nextMd) {
-      fs.writeFileSync(mdPath, nextMd, 'utf8');
+      replaceRecord(mdPath,nextMd);
     }
   }
 
@@ -1445,26 +1619,47 @@ function syncOneSessionUnlocked(rawPayload, options = {}, ctx = CONFIG) {
 
   // 3. temp/
   if (info.transcriptFullPath && fs.existsSync(info.transcriptFullPath)) {
-    copyFileIfChanged(info.transcriptFullPath, path.join(tempDir, 'transcript_full.jsonl'));
-  } else if (ctx.agentKey === 'codex' && info.transcriptPath && fs.existsSync(info.transcriptPath)) {
-    copyFileIfChanged(info.transcriptPath, path.join(tempDir, 'transcript_full.jsonl'));
+    const full=path.join(tempDir,'transcript_full.jsonl');
+    const prior=fs.lstatSync(full,{throwIfNoEntry:false});
+    const next=fs.lstatSync(info.transcriptFullPath);
+    if (next.isFile() && next.size && (!prior || (prior.isFile() && next.size>=prior.size))) {
+      const data=fs.readFileSync(info.transcriptFullPath);
+      if (data.length===next.size && (!prior || prior.size!==next.size || !data.equals(fs.readFileSync(full))))
+        replaceRecord(full,data);
+    }
   }
   if (info.sourceDir) {
     syncDirIncremental(
       path.join(info.sourceDir, '.system_generated', 'steps'),
-      path.join(tempDir, 'steps')
+      path.join(tempDir, 'steps'),
+      copyFileIfChanged,
+      { bestEffort: true }
     );
     syncDirIncremental(
       path.join(info.sourceDir, '.system_generated', 'tasks'),
-      path.join(tempDir, 'tasks')
+      path.join(tempDir, 'tasks'),
+      copyFileIfChanged,
+      { bestEffort: true }
     );
-    syncDirIncremental(path.join(info.sourceDir, 'scratch'), path.join(tempDir, 'scratch'));
+    syncDirIncremental(
+      path.join(info.sourceDir, 'scratch'),
+      path.join(tempDir, 'scratch'),
+      copyFileIfChanged,
+      {
+        bestEffort: true,
+        skipDirs: SCRATCH_SKIP_DIRS,
+        skipExts: SCRATCH_SKIP_EXTS,
+        maxFileBytes: SCRATCH_MAX_FILE_BYTES,
+      }
+    );
   }
 
+  const scan=new Map();
   // 4. 若归属于顶层多 AI 共享项目，自动刷新《项目索引.json》与初始化《协作日志.md》表头
   if (target.isSharedProject) {
     try {
-      refreshSharedProjectIndex(path.dirname(target.sessionDir), target.containerName);
+      refreshSharedProjectIndex(path.dirname(target.sessionDir), target.containerName,
+        options.forceScanDuplicates || ctx.backgroundMaintenance ? null : path.basename(target.sessionDir),scan);
     } catch (idxErr) {
       logError(idxErr, 'REFRESH_PROJECT_INDEX', ctx);
     }
@@ -1473,11 +1668,11 @@ function syncOneSessionUnlocked(rawPayload, options = {}, ctx = CONFIG) {
   // 5. 顺带执行本客户端专属 B1 会话镜像归档检查 + 跨 Agent 共享项目双向注册/整项目删除归档
   if (!options.skipAutoPrune) {
     try {
-      pruneClientDeletedSessionsUnlocked(info.conversationId, ctx);
+      pruneClientDeletedSessionsUnlocked(info.conversationId, ctx,scan);
     } catch (pruneErr) {
       logError(pruneErr, 'AUTO_PRUNE_DELETED', ctx);
     }
-    runLinkedProjectSync(ctx);
+    runLinkedProjectSync(ctx, { silentLockTimeout: Boolean(options.silentLockTimeout) });
   }
 
   return {
@@ -1491,24 +1686,59 @@ function syncOneSessionUnlocked(rawPayload, options = {}, ctx = CONFIG) {
 }
 
 function syncOneSession(rawPayload, options = {}, ctx = CONFIG) {
-  return withFileLock(ctx.lockFile, () => syncOneSessionUnlocked(rawPayload, options, ctx), ctx);
+  return withFileLock(ctx.lockFile,()=>withCodexSnapshot(ctx,local=>
+    syncOneSessionUnlocked(rawPayload,options,local)),ctx);
 }
 
 // ===================== 历史批量同步 --all =====================
 
-function runLinkedProjectSync(ctx = CONFIG) {
+function runLinkedProjectSync(ctx = CONFIG, opts = {}) {
   try {
     const projSyncCandidate = fs.existsSync(path.join(__dirname, 'sync-projects.cjs'))
       ? path.join(__dirname, 'sync-projects.cjs')
       : path.join(__dirname, 'sync-projects-template.cjs');
     if (fs.existsSync(projSyncCandidate)) {
       const projSync = require(projSyncCandidate);
-      return projSync.syncSharedProjects();
+      return projSync.syncSharedProjects({codexSnapshot:ctx.codexSnapshot});
     }
   } catch (err) {
-    logError(err, 'LINKED_PROJECT_SYNC', ctx);
+    if (!(opts.silentLockTimeout && err?.code === 'LOCK_TIMEOUT')) {
+      logError(err, 'LINKED_PROJECT_SYNC', ctx);
+    }
   }
   return null;
+}
+
+function syncSingleSessionById(sessionId, ctx = CONFIG) {
+  if (!sessionId || typeof sessionId !== 'string') throw Error('请指定会话 ID');
+  const id = sessionId.trim();
+  let payload = { conversationId: id };
+  if (ctx.agentKey === 'codex') {
+    const summary = querySingleCodexSummary(id, ctx);
+    let transcriptPath = summary?.rolloutPath && fs.existsSync(summary.rolloutPath) ? summary.rolloutPath : '';
+    if (!transcriptPath && fs.existsSync(ctx.sourceSessionsRoot)) {
+      const hit = collectJsonlFilesRecursive(ctx.sourceSessionsRoot).find(f => path.basename(f).includes(id));
+      if (hit) transcriptPath = hit;
+    }
+    if (!transcriptPath) throw Error('未找到指定 Codex 会话日志 ' + id);
+    const meta = extractSessionMetaFromJsonl(transcriptPath);
+    payload = {
+      conversationId: id,
+      transcriptPath,
+      cwd: meta.cwd || summary?.cwd || '',
+      title: summary?.title || '',
+    };
+  } else if (ctx.agentKey === 'antigravity') {
+    const dir = path.join(ctx.sourceSessionsRoot, id);
+    if (!fs.existsSync(dir)) throw Error('未找到指定 Antigravity 会话目录 ' + id);
+    payload = { conversationId: id, artifactDirectoryPath: dir };
+  } else if (ctx.sourceSessionsRoot && fs.existsSync(ctx.sourceSessionsRoot)) {
+    const hit = collectJsonlFilesRecursive(ctx.sourceSessionsRoot).find(f => path.basename(f).includes(id));
+    if (!hit) throw Error('未找到指定会话日志 ' + id);
+    const meta = extractSessionMetaFromJsonl(hit);
+    payload = { conversationId: id, transcriptPath: hit, cwd: meta.cwd || '' };
+  }
+  return syncOneSession(payload, { forceScanDuplicates: true, skipAutoPrune: true }, ctx);
 }
 
 function collectJsonlFilesRecursive(rootDir, maxDepth = 5, curDepth = 0) {
@@ -1604,6 +1834,7 @@ function syncAllHistory(ctx = CONFIG) {
 
   const results = [];
   const skippedSubagents = [];
+  const skippedMissingProjects = [], protectedSessions=[];
   const handledDirs = new Set();
 
   return withFileLock(
@@ -1637,7 +1868,9 @@ function syncAllHistory(ctx = CONFIG) {
           { summaryInfo, forceScanDuplicates: true, skipAutoPrune: true },
           ctx
         );
-        if (res && res.skipped) skippedSubagents.push(entry.name);
+        if (res?.reason === 'missing-project') skippedMissingProjects.push(res.conversationId);
+        else if (res?.skipped && !res.reason.startsWith('subagent')) protectedSessions.push({id:res.conversationId,reason:res.reason});
+        else if (res && res.skipped) skippedSubagents.push(entry.name);
         else if (res) results.push(res);
       }
 
@@ -1671,7 +1904,9 @@ function syncAllHistory(ctx = CONFIG) {
             { forceScanDuplicates: true, skipAutoPrune: true },
             ctx
           );
-          if (res && res.skipped) skippedSubagents.push(meta.id);
+          if (res?.reason === 'missing-project') skippedMissingProjects.push(res.conversationId);
+          else if (res?.skipped && !res.reason.startsWith('subagent')) protectedSessions.push({id:res.conversationId,reason:res.reason});
+          else if (res && res.skipped) skippedSubagents.push(meta.id);
           else if (res) results.push(res);
         }
       }
@@ -1682,6 +1917,7 @@ function syncAllHistory(ctx = CONFIG) {
         version: SCRIPT_VERSION,
         agentKey: ctx.agentKey,
         syncedCount: results.length,
+        skippedMissingProjects,protectedSessions,
         skippedSubagentsCount: skippedSubagents.length,
         skippedSubagents,
         prunedDeleted: pruneRes,
@@ -1701,7 +1937,8 @@ function collectLiveClientSessionIds(ctx = CONFIG) {
 
   if (ctx.agentKey === 'antigravity') {
     const agyAppRoot = path.dirname(ctx.sourceSessionsRoot);
-    const brainExists = Boolean(ctx.sourceSessionsRoot && fs.existsSync(ctx.sourceSessionsRoot));
+    const brainExists = !!ctx.sourceSessionsRoot && regularDir(ctx.sourceSessionsRoot);
+    const sources=[fileIdentity(ctx.sourceSessionsRoot)];
     if (brainExists) {
       for (const e of fs.readdirSync(ctx.sourceSessionsRoot, { withFileTypes: true })) {
         if (e.isDirectory() && e.name !== 'tempmediaStorage') ids.add(e.name);
@@ -1709,16 +1946,20 @@ function collectLiveClientSessionIds(ctx = CONFIG) {
     }
     for (const sub of ['conversations', 'conversations_archive']) {
       const d = path.join(agyAppRoot, sub);
-      if (!fs.existsSync(d)) continue;
+      sources.push(fileIdentity(d));
+      if (!regularDir(d)) continue;
       for (const f of fs.readdirSync(d)) {
         if (f.endsWith('.db')) ids.add(path.basename(f, '.db'));
       }
     }
     if (fs.existsSync(ctx.antigravitySummaryDb)) {
-      const summaryMap = loadAntigravitySummariesMap(ctx);
-      for (const k of summaryMap.keys()) ids.add(k);
+      const summary=withReadOnlySqliteCopy(ctx.antigravitySummaryDb,
+        db=>db.prepare('SELECT conversation_id FROM conversation_summaries').all());
+      if (!summary) return {reliable:false,ids};
+      for (const row of summary) if(row.conversation_id) ids.add(row.conversation_id);
     }
-    return { reliable: brainExists && ids.size > 0, ids };
+    sources.push(fileIdentity(ctx.antigravitySummaryDb));
+    return {reliable:brainExists && ids.size>0,ids,source:sources.join('/')};
   }
 
   if (ctx.agentKey === 'codex') {
@@ -1726,21 +1967,23 @@ function collectLiveClientSessionIds(ctx = CONFIG) {
     const sqlitePath = path.join(ctx.codexHome, 'state_5.sqlite');
     let sqliteQueried = false;
     if (fs.existsSync(sqlitePath)) {
-      withReadOnlySqliteCopy(sqlitePath, (db) => {
-        sqliteQueried = true;
+      codexRead(ctx, (db) => {
         const rows = db.prepare('SELECT id FROM threads').all();
+        sqliteQueried = true;
         for (const r of rows) {
           if (r && r.id) ids.add(r.id);
         }
       });
     }
+    if (fs.existsSync(sqlitePath) && !sqliteQueried) return {reliable:false,ids};
     if (!sqliteQueried && sessExists) {
       for (const jf of collectJsonlFilesRecursive(ctx.sourceSessionsRoot)) {
         const sid = extractSessionIdFromJsonl(jf);
         if (sid) ids.add(sid);
       }
     }
-    return { reliable: (sqliteQueried || sessExists) && ids.size > 0, ids };
+    const source = sqliteQueried ? 'sqlite/' + fileIdentity(sqlitePath) : fileIdentity(ctx.sourceSessionsRoot);
+    return { reliable: (sqliteQueried || sessExists) && ids.size > 0 && source !== 'sqlite/', ids, source };
   }
 
   if (!ctx.sourceSessionsRoot || !fs.existsSync(ctx.sourceSessionsRoot)) {
@@ -1758,9 +2001,8 @@ function collectLiveClientSessionIds(ctx = CONFIG) {
  */
 function doesMetadataBelongToAgent(meta, ctx = CONFIG) {
   if (!meta || typeof meta !== 'object') return false;
-  if (meta.agentKey && String(meta.agentKey).toLowerCase() === ctx.agentKey) {
-    return true;
-  }
+  if (meta.agentKey && normalizeAgentKeyAlias(meta.agentKey) !== ctx.agentKey) return false;
+  if (!meta.agent && meta.agentKey) return true;
   if (meta.agent && typeof meta.agent === 'string') {
     const mLower = meta.agent.trim().toLowerCase();
     return (
@@ -1789,7 +2031,7 @@ function sessionOwner(dir, id, ctx) {
   if (!regularDir(context) || !fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()) return false;
   const m = readJsonSafe(file,null);
   return typeof id === 'string' && !!id && (m?.conversationId || m?.id || m?.threadId) === id &&
-    (!m.agentKey || m.agentKey === ctx.agentKey) && doesMetadataBelongToAgent({agent:m.agent},ctx);
+    doesMetadataBelongToAgent(m,ctx);
 }
 function sessionPath(ctx, parent, name) {
   if (!safeSegment(parent) || !safeSegment(name) || parent.startsWith('.') ||
@@ -1959,11 +2201,98 @@ function restoreSession(name,ctx,apply) {
   return {restored:apply,originalPath:dest,conversationId:m.conversationId};
 }
 
-function pruneClientDeletedSessionsUnlocked(activeConversationId = '', ctx = CONFIG) {
-  const live = collectLiveClientSessionIds(ctx);
+// 只在本端确认见过的会话消失后才计时。换库、批量缺失或整项目恢复时丢弃旧删除依据。
+function* sessionMetadata(dir) {
+  for(const entry of fs.readdirSync(dir,{withFileTypes:true})) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    const d=path.join(dir,entry.name),context=path.join(d,'context'),file=path.join(context,'元数据.json');
+    if (fs.lstatSync(context,{throwIfNoEntry:false})?.isDirectory() &&
+        fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()) yield [d,readJsonSafe(file,null)];
+  }
+}
+function reviewSessions(ctx,live,active,checkFile,scan) {
+  const raw = readJsonSafe(checkFile,null);
+  const previous = raw?.version === 1 ? raw : {};
+  const history = projectHistory(ctx);
+  const checks = Object.create(null);
+  const candidates = [];
+  const seen = new Set();
+  const source = live.source || fileIdentity(ctx.sourceSessionsRoot);
+  const continuity = source && previous.source === source && Array.isArray(previous.anchors) &&
+    previous.anchors.some(id=>live.ids.has(id)) && live.ids.size >= previous.count-1;
+  const now = Date.now();
+  let held = 0;
+  // 只在出现候选时核对原始及客户端归档日志，避免把客户端的“收起”视作删除。
+  let localIds;
+  function presentElsewhere(id) {
+    if(ctx.agentKey!=='codex') return false;
+    if(!localIds) {
+      localIds=new Set();
+      const roots=[path.join(ctx.codexHome,'archived_sessions')];
+      if(live.source?.startsWith('sqlite/')) roots.push(ctx.sourceSessionsRoot);
+      for(const root of roots) {
+        if (!regularDir(root)) continue;
+        for(const f of collectJsonlFilesRecursive(root)) {
+          const match=path.basename(f).match(/([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})\.jsonl(?:\.zstd)?$/i);
+          localIds.add(match ? match[1] : extractSessionIdFromJsonl(f));
+        }
+      }
+    }
+    return localIds.has(id);
+  }
+  for (const parent of fs.readdirSync(ctx.projectRoot,{withFileTypes:true})) {
+    const container = parent.name;
+    if (!parent.isDirectory() || parent.isSymbolicLink() ||
+        !(container === ctx.bucketDirName || isSharedProjectDirName(container,ctx))) continue;
+    const dir = path.join(ctx.projectRoot,container);
+    const epoch = fileIdentity(dir) + '/' + (history[container.toLowerCase()]?.token || '');
+    for (const [sessionDir,m] of scan?.get(dir) || sessionMetadata(dir)) {
+      const id = m?.conversationId || m?.id || m?.threadId;
+      if (typeof id !== 'string' || !id || !doesMetadataBelongToAgent(m,ctx)) continue;
+      if (seen.has(id)) { delete checks[id]; continue; }
+      seen.add(id);
+      const identity = epoch + '/' + fileIdentity(sessionDir);
+      if (live.ids.has(id)) { checks[id]={identity}; continue; }
+      const old = continuity && Object.hasOwn(previous.checks || {},id) && previous.checks[id];
+      if (!old || old.identity !== identity || active === id || presentElsewhere(id) ||
+          fs.lstatSync(path.join(sessionDir,'.awo-restored.json'),{throwIfNoEntry:false})) {
+        held++;
+        continue;
+      }
+      const since = Number.isSafeInteger(old.since) && old.since>0 && old.since<=now ? old.since : now;
+      checks[id] = {identity,since};
+      candidates.push({id,sessionDir,since,identity});
+    }
+  }
+  const confirmed = [];
+  for (const item of candidates) {
+    if (candidates.length !== 1 || !checks[item.id]) {
+      held++;
+      delete checks[item.id];
+    } else if (now-item.since >= 60000) confirmed.push(item);
+  }
+  const anchors=[];
+  for (const id of live.ids) { anchors.push(id); if (anchors.length===16) break; }
+  const state = {version:1,source,anchors,count:live.ids.size,checks,held};
+  return {confirmed,held,save(){
+    if (JSON.stringify(state)!==JSON.stringify(raw)) writeJsonAtomic(checkFile,state,{skipBackup:true});
+  },checks};
+}
+
+function pruneClientDeletedSessionsUnlocked(activeConversationId = '', ctx = CONFIG,scan=null) {
+  const checkFile = path.join(ctx.toolsDir,'session-checks',ctx.agentKey+'.json');
+  if (isSymlinkOrJunction(path.dirname(checkFile)) || isSymlinkOrJunction(checkFile))
+    throw Error('会话复核目录异常');
+  const reset = () => {
+    if (fs.existsSync(checkFile)) writeJsonAtomic(checkFile,{},{skipBackup:true});
+  };
+  let live;
+  try { live = collectLiveClientSessionIds(ctx); }
+  catch (e) { reset(); throw e; }
   const purgedExpired = purgeExpiredDeletedArchives(ctx.deletedRetentionDays, ctx);
 
   if (!live.reliable) {
+    reset();
     return {
       agentKey: ctx.agentKey,
       skipped: true,
@@ -1972,27 +2301,19 @@ function pruneClientDeletedSessionsUnlocked(activeConversationId = '', ctx = CON
       purgedExpired,
     };
   }
-  if (activeConversationId) live.ids.add(activeConversationId);
+  const review = reviewSessions(ctx,live,activeConversationId,checkFile,scan);
 
   const sessionMap = readStateJsonStrict(ctx.mapFile, {}, ctx);
   let mapDirty = false;
   const archivedDeleted = [];
-  const handledDirs = new Set();
   const touchedSharedProjects = new Set();
 
-  const archiveOneDeletedDir = (convId, sessionDir, verifiedOwner) => {
-    const norm = normalizePath(sessionDir).toLowerCase();
-    if (handledDirs.has(norm)) return;
-    handledDirs.add(norm);
-
-    if (!fs.existsSync(sessionDir) || isSymlinkOrJunction(sessionDir)) {
-      if (Object.prototype.hasOwnProperty.call(sessionMap, convId)) {
-        delete sessionMap[convId];
-        mapDirty = true;
-      }
-      return;
-    }
-
+  const archiveOneDeletedDir = (convId, sessionDir, identity) => {
+    if (!validSessionTarget(sessionDir,convId,ctx) ||
+        (Object.hasOwn(sessionMap,convId) && !samePath(sessionMap[convId],sessionDir))) return;
+    const parent = path.dirname(sessionDir);
+    const epoch = projectHistory(ctx)[path.basename(parent).toLowerCase()]?.token || '';
+    if (identity !== [fileIdentity(parent),epoch,fileIdentity(sessionDir)].join('/')) return;
     const containerName = path.basename(path.dirname(sessionDir));
     const sessionName = path.basename(sessionDir);
     if (sessionPath(ctx,containerName,sessionName) !== sessionDir ||
@@ -2011,15 +2332,15 @@ function pruneClientDeletedSessionsUnlocked(activeConversationId = '', ctx = CON
       );
     }
 
+    const nowIso = new Date().toISOString();
+    const expireIso = new Date(
+      Date.now() + ctx.deletedRetentionDays * 24 * 60 * 60 * 1000
+    ).toISOString();
     fs.renameSync(sessionDir, destDir);
     if (isSharedProjectDirName(containerName, ctx)) {
       touchedSharedProjects.add(containerName);
     }
 
-    const nowIso = new Date().toISOString();
-    const expireIso = new Date(
-      Date.now() + ctx.deletedRetentionDays * 24 * 60 * 60 * 1000
-    ).toISOString();
     try {
       writeJsonAtomic(
         path.join(destDir, '.deleted-meta.json'),
@@ -2043,6 +2364,7 @@ function pruneClientDeletedSessionsUnlocked(activeConversationId = '', ctx = CON
       mapDirty = true;
     }
     events.record(path.join(ctx.projectRoot,'_tools'),'archive-session',ctx.agentKey,path.basename(destDir));
+    delete review.checks[convId];
     archivedDeleted.push({
       conversationId: convId,
       from: sessionDir,
@@ -2055,53 +2377,17 @@ function pruneClientDeletedSessionsUnlocked(activeConversationId = '', ctx = CON
     );
   };
 
-  // 1. 检查当前客户端自己的 session-map/<agentKey>.json（仍二次核验目录内元数据不冲突）
-  for (const [convId, mappedDir] of Object.entries(sessionMap)) {
-    if (!live.ids.has(convId)) {
-      const meta = readJsonSafe(path.join(mappedDir, 'context', '元数据.json'), null);
-      // 若目录含元数据且明确属于别的 agent，绝不动；若属于本 agent（或同 convId 的空壳）才归档
-      if (meta && meta.agent && !doesMetadataBelongToAgent(meta, ctx)) continue;
-      if (meta && (meta.conversationId || meta.id) === convId) {
-        archiveOneDeletedDir(convId, mappedDir, true);
-      } else if (!fs.existsSync(mappedDir)) {
-        delete sessionMap[convId];
-        mapDirty = true;
-      }
-    }
-  }
-
-  // 2. 扫描顶层各共享项目 + 当前客户端散聊桶：仅处理 元数据.json 中 agent 明确等于当前客户端的目录！
-  if (fs.existsSync(ctx.projectRoot)) {
-    for (const pEntry of fs.readdirSync(ctx.projectRoot, { withFileTypes: true })) {
-      if (!pEntry.isDirectory()) continue;
-      const pLower = pEntry.name.toLowerCase();
-      if (ctx.reservedLowerSet.has(pLower)) continue;
-      // 其他客户端的散聊桶直接跳过，绝不跨桶扫描
-      const bucketInfo = ctx.bucketNamesLowerMap.get(pLower);
-      if (bucketInfo && bucketInfo.key !== ctx.agentKey) continue;
-
-      const pPath = path.join(ctx.projectRoot, pEntry.name);
-      if (isSymlinkOrJunction(pPath)) continue;
-
-      let sEntries = [];
-      try {
-        sEntries = fs.readdirSync(pPath, { withFileTypes: true });
-      } catch (_) {
+  for (const {id,sessionDir,identity} of review.confirmed) {
+    if (ctx.agentKey==='codex') {
+      const fresh=collectLiveClientSessionIds({...ctx,codexSnapshot:null});
+      if (!fresh.reliable || fresh.source!==live.source || fresh.ids.has(id) || fresh.ids.size<live.ids.size) {
+        delete review.checks[id];
         continue;
       }
-      for (const sEntry of sEntries) {
-        if (!sEntry.isDirectory()) continue;
-        const sDir = path.join(pPath, sEntry.name);
-        if (isSymlinkOrJunction(sDir)) continue;
-        const meta = readJsonSafe(path.join(sDir, 'context', '元数据.json'), null);
-        if (!doesMetadataBelongToAgent(meta, ctx)) continue;
-        const metaId = meta && (meta.conversationId || meta.id || meta.threadId);
-        if (metaId && !live.ids.has(metaId)) {
-          archiveOneDeletedDir(metaId, sDir, true);
-        }
-      }
     }
+    archiveOneDeletedDir(id,sessionDir,identity);
   }
+  review.save();
 
   if (mapDirty) {
     writeJsonAtomic(ctx.mapFile, sessionMap);
@@ -2118,6 +2404,8 @@ function pruneClientDeletedSessionsUnlocked(activeConversationId = '', ctx = CON
     agentKey: ctx.agentKey,
     retentionDays: ctx.deletedRetentionDays,
     deletedArchiveDir: ctx.deletedArchiveDir,
+    held:review.held,
+    pending:Object.values(review.checks).filter(v=>v.since).length,
     archivedDeletedCount: archivedDeleted.length,
     archivedDeleted,
     purgedExpiredCount: purgedExpired.length,
@@ -2237,7 +2525,7 @@ function generateStorageReport(ctx = CONFIG) {
 function runSelfTest(customFixturesDir) {
   const defaultFixtures = path.resolve(__dirname, '..', 'fixtures');
   const pluginSkillFixtures =
-    path.join(process.env.AI_AGENT_PLUGIN_ROOT || path.join((path.basename(__dirname) === '_tools' ? path.resolve(__dirname, '../..') : path.join(require('node:os').homedir(), 'AgentHub')), 'Plugin'), 'skill','agent-hub','fixtures');
+    path.join(process.env.AI_AGENT_PLUGIN_ROOT || path.join((path.basename(__dirname) === '_tools' ? path.resolve(__dirname, '../..') : path.join(require('node:os').homedir(), 'AgentHub')), 'Plugin'), 'skill', 'agent-hub', 'fixtures');
   const fixturesDir =
     customFixturesDir ||
     (fs.existsSync(defaultFixtures) ? defaultFixtures : pluginSkillFixtures);
@@ -2289,11 +2577,11 @@ function runSelfTest(customFixturesDir) {
   // 验证 v3.0 路由分流器（共享项目 vs 客户端散聊桶）
   const agyCtx = buildRuntimeContext('antigravity');
   const codexCtx = buildRuntimeContext('codex');
-  const rShared = resolveProjectOrBucket([path.join(agyCtx.projectRoot, 'DemoProject')], agyCtx);
+  const rShared = resolveProjectOrBucket([path.join(agyCtx.projectRoot, 'STM32')], agyCtx);
   const rBucketEmpty = resolveProjectOrBucket([], codexCtx);
   const rBucketSelf = resolveProjectOrBucket([path.join(agyCtx.projectRoot, 'Antigravity')], agyCtx);
-  if (!rShared.isSharedProject || rShared.containerName !== 'DemoProject') {
-    failures.push('v3 route failed: DemoProject should be recognized as shared project');
+  if (!rShared.isSharedProject || rShared.containerName !== 'STM32') {
+    failures.push('v3 route failed: STM32 should be recognized as shared project');
   }
   if (rBucketEmpty.isSharedProject || rBucketEmpty.containerName !== 'Codex') {
     failures.push('v3 route failed: empty workspace in codex should route to Codex bucket');
@@ -2341,10 +2629,40 @@ function readStdin() {
   });
 }
 
+// 临时全量轨迹只由用户点名生成，遇到不同旧文件保留两者。
+function materializeFull(ctx,id) {
+  const map=readStateJsonStrict(ctx.mapFile,{},ctx),dir=map[id];
+  if (ctx.agentKey!=='codex' || !validSessionTarget(dir,id,ctx)) throw Error('请核实 Codex 会话归属');
+  const src=path.join(dir,'context','transcript.jsonl'),temp=path.join(dir,'temp');
+  if (!fs.lstatSync(src,{throwIfNoEntry:false})?.isFile() || !fs.statSync(src).size || !regularDir(temp))
+    throw Error('缺少可用的原始记录或临时目录');
+  const digest=fileDigest(src);
+  let dest=path.join(temp,'transcript_full.jsonl');
+  if (fs.lstatSync(dest,{throwIfNoEntry:false})) {
+    if (!fs.lstatSync(dest).isFile()) throw Error('临时记录类型异常');
+    if (fileDigest(dest)!==digest) dest=path.join(temp,'transcript_full_'+digest.slice(0,16)+'.jsonl');
+  }
+  if (!fs.lstatSync(dest,{throwIfNoEntry:false})) fs.copyFileSync(src,dest,fs.constants.COPYFILE_EXCL);
+  if (!fs.lstatSync(dest).isFile() || fileDigest(dest)!==digest) throw Error('副本校验失败，保留原文件');
+  return {file:dest};
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const ctx = buildRuntimeContext(parseCliAgentKey(args));
+  const isHook = args.includes('--hook') || !args.some(a=>a.startsWith('--') && !a.startsWith('--agent'));
+  if (!ctx.enabled && isHook) {
+    process.stdout.write('{}\n');
+    return;
+  }
 
+  if (ctx.invalidConfig) throw Error('会话配置异常，保留原数据');
+  if (args.includes('--full-transcript')) {
+    if (args.length!==4 || args[0]!=='--agent' || args[1]!=='codex' || args[2]!=='--full-transcript')
+      throw Error('用法 --agent codex --full-transcript 会话ID');
+    console.log(JSON.stringify(withFileLock(ctx.lockFile,()=>materializeFull(ctx,args[3]),ctx)));
+    return;
+  }
   if (args.includes('--upgrade-legacy') || args.includes('--migrate-legacy') || args.includes('--bin') || args.includes('--restore-session') || args.includes('--apply')) {
     if (args[0] !== '--agent' || !args[1] || normalizeAgentKeyAlias(args[1]) !== ctx.agentKey)
       throw Error('回收站命令必须以 --agent <客户端> 开头');
@@ -2377,15 +2695,17 @@ async function main() {
   }
   if (args.includes('--refresh-index') && args[args.indexOf('--refresh-index') + 1]) {
     const pDir = path.resolve(args[args.indexOf('--refresh-index') + 1]);
-    const idxData = refreshSharedProjectIndex(pDir, path.basename(pDir));
+    const idxData = withFileLock(ctx.lockFile, () => refreshSharedProjectIndex(pDir, path.basename(pDir)), ctx);
     console.log(JSON.stringify(idxData, null, 2));
     return;
   }
   if (args.includes('--prune-deleted')) {
+    const pruneHook = args.includes('--hook');
     try {
-      const res = pruneClientDeletedSessions('', ctx);
-      const projSyncRes = runLinkedProjectSync(ctx);
-      if (args.includes('--hook')) {
+      const {res,projSyncRes}=withCodexSnapshot(ctx,local=>({
+        res:pruneClientDeletedSessions('',local),projSyncRes:runLinkedProjectSync(local, { silentLockTimeout: pruneHook })
+      }));
+      if (pruneHook) {
         process.stdout.write('{}\n');
       } else {
         console.log(
@@ -2393,10 +2713,15 @@ async function main() {
         );
       }
     } catch (err) {
-      logError(err, 'PRUNE_DELETED', ctx);
-      if (args.includes('--hook')) process.stdout.write('{}\n');
+      if (!(pruneHook && err?.code === 'LOCK_TIMEOUT')) logError(err, 'PRUNE_DELETED', ctx);
+      if (pruneHook) process.stdout.write('{}\n');
       else throw err;
     }
+    return;
+  }
+  if (args.includes('--sync-id')) {
+    const idArg = args[args.indexOf('--sync-id') + 1];
+    console.log(JSON.stringify(syncSingleSessionById(idArg, ctx), null, 2));
     return;
   }
   if (args.includes('--all')) {
@@ -2405,8 +2730,14 @@ async function main() {
   }
   try {
     const raw = await readStdin();
-    if (raw && raw.trim()) events.schedule(ctx,syncOneSession(JSON.parse(raw), {}, ctx));
+    if (raw && raw.trim()) {
+      const session = syncOneSession(JSON.parse(raw), { silentLockTimeout: isHook }, ctx);
+      if (session?.skipped && session.reason.startsWith('transcript-'))
+        logError(new Error('保留旧记录 '+session.reason),'TRANSCRIPT',ctx);
+      if (ctx.backgroundMaintenance && !session?.skipped) events.schedule(ctx,session);
+    }
   } catch (err) {
+    // Stop 主归档对应单条具体会话，若仍抢锁超时必须留痕以便核查补同步（仅 SessionStart 巡检与连带项目同步静默退让）。
     logError(err, 'HOOK_MAIN', ctx);
   }
   process.stdout.write('{}\n');
@@ -2425,6 +2756,7 @@ module.exports = {
   resolveProjectOrBucket,
   refreshSharedProjectIndex,
   doesMetadataBelongToAgent,
+  validSessionTarget,
   readStateJsonStrict,
   writeJsonAtomic,
   withFileLock,

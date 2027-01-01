@@ -20,14 +20,16 @@ const claudeAdapter = {
     if (!fs.existsSync(fp)) return { reliable: false, projectsByPath: map, totalRecords: 0 };
     try {
       const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      const projs = obj && typeof obj.projects === 'object' ? obj.projects : {};
+      const projs=obj?.projects ?? {};
+      if (!obj || Array.isArray(obj) || typeof obj!=='object' || typeof projs!=='object' ||
+          Array.isArray(projs) || obj.projects===null) throw Error('项目清单异常');
       for (const k of Object.keys(projs)) {
         const norm = normalizeWinPath(k);
         if (norm) map.set(norm.toLowerCase(), { id: norm, name: path.basename(norm), path: norm });
       }
       return { reliable: true, projectsByPath: map, totalRecords: map.size };
     } catch (_) {
-      return { reliable: false, projectsByPath: map, totalRecords: 0 };
+      return { reliable: false, corrupt:true, projectsByPath: map, totalRecords: 0 };
     }
   },
   registerProject(cfg, _projName, projPath) {

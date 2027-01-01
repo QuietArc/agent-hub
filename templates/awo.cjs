@@ -16,6 +16,56 @@ const hub = path.join(plugins,'sync-plugins.cjs');
 const exists = f => fs.lstatSync(f,{throwIfNoEntry:false});
 const sha = text => crypto.createHash('sha256').update(text).digest('hex');
 
+// 体检专用。只查映射涉及的目录和相应归档，不读取对话正文，不修复或删除记录。
+function inspectMappings(agent,map) {
+  const api = require(sessions);
+  const ctx = api.buildRuntimeContext(agent);
+  const result = {active:0,archived:0,missing:0,unknownOwner:0,conflict:0,pending:0,held:0};
+  const folder = path.join(root,'_archive','deleted-projects');
+  let archives;
+  const matches = (dir,id) => {
+    const context = path.join(dir,'context'), meta = path.join(context,'元数据.json');
+    if (!exists(dir)?.isDirectory() || !exists(context)?.isDirectory() || !exists(meta)?.isFile()) return false;
+    const m = json(meta);
+    return (m.conversationId || m.id || m.threadId) === id ? m : false;
+  };
+  function archived(parent,leaf,id) {
+    if (!exists(path.dirname(folder))?.isDirectory() || !exists(folder)?.isDirectory()) return false;
+    archives ||= fs.readdirSync(folder,{withFileTypes:true}).filter(e=>e.isDirectory());
+    for (const item of archives) {
+      if (!item.name.endsWith('_'+path.basename(parent))) continue;
+      const dir=path.join(folder,item.name), marker=path.join(dir,'.deleted-project-meta.json');
+      if (!exists(marker)?.isFile() || json(marker).originalPath !== parent) continue;
+      const m = matches(path.join(dir,leaf),id);
+      if (m && api.doesMetadataBelongToAgent(m,ctx)) return true;
+    }
+    return false;
+  }
+  for (const [id,file] of Object.entries(map)) {
+    try {
+      if (api.validSessionTarget(file,id,ctx)) { result.active++; continue; }
+      const parent=path.dirname(file), bucket=path.basename(parent);
+      if (path.dirname(parent)!==root || (bucket!==ctx.bucketDirName && !api.isSharedProjectDirName(bucket,ctx)) ||
+          exists(parent)?.isSymbolicLink()) { result.conflict++; continue; }
+      if (!exists(file)) {
+        if (archived(parent,path.basename(file),id)) result.archived++;
+        else result.missing++;
+        continue;
+      }
+      const m = matches(file,id);
+      if (m && !m.agent && !m.agentKey) result.unknownOwner++;
+      else result.conflict++;
+    } catch (_) {result.conflict++;}
+  }
+  const file=path.join(tools,'session-checks',agent+'.json');
+  if (exists(path.dirname(file))?.isDirectory() && exists(file)?.isFile()) {
+    const state=json(file);
+    result.held=state.held || 0;
+    result.pending=Object.values(state.checks || {}).filter(v=>v.since).length;
+  }
+  return result;
+}
+
 function doctor() {
   const issues = [], warnings = [], agents = {};
   const maintenanceLog=path.join(cache,'last-run.json');
@@ -31,11 +81,18 @@ function doctor() {
   const links = run(path.join(tools,'migrate-v2-to-v3.cjs'),['--doctor'],'历史联接异常');
   const plugin = run(hub,['--doctor'],'插件体检异常');
   const plan = run(hub,['--target','enabled','--dry-run'],'插件预览失败');
+  const recordedLogs=Object.entries(plugin.checks?.errorLogs||{}).filter(([,info])=>info?.status==='recorded')
+    .map(([kind,info])=>({kind,lastWrite:info.lastWrite}));
+  if (recordedLogs.length) warnings.push('保留历史错误日志，最后写入 '+recordedLogs.map(x=>x.lastWrite).sort().at(-1));
   const pending = status.pending?.length;
   const historyResult=run(hub,['--history'],'批次历史不可读');
   if(Array.isArray(historyResult)&&historyResult.some(b=>b.status==='needs-review'||(b.status==='pending'&&Date.now()-Date.parse(b.at)>300000)))
     issues.push('存在未完成的同步批次，保留现场待复核');
+  const removals = status.removals || [];
+  if (removals.length) warnings.push('有项目入口待客户端空闲后重试移除');
   if (pending) warnings.push('有项目等待移除复核');
+  if (status.pending?.some(x=>Object.values(x.missingSince).some(v=>v.review)))
+    warnings.push('单端同时缺失多个项目或旧清单证据不足，已暂停自动归档，请核对后重新打开或明确归档');
   const states = [path.join(tools,'project-registry.json'),path.join(plugins,'managed-state.json')];
   for (const agent of config.enabledAgents) {
     if (!/^[a-z0-9_-]+$/.test(agent)) throw Error('客户端名无效');
@@ -47,12 +104,41 @@ function doctor() {
     agents[agent] = {projects:snap?.registeredSharedProjects?.length ?? null,
       reliable:snap?.reliable ?? null, sessionsMapped:null, archived:bin.items?.length,
       legacy:bin.legacy?.length, invalid:bin.invalid?.length, mcp:mcp?.status || '未检测到分发目标'};
+    if (snap?.sourceCounts) {
+      agents[agent].sourceCounts=snap.sourceCounts;
+      agents[agent].disagreement=snap.disagreement;
+      agents[agent].missingSources=snap.missingSources;
+      if (snap.disagreement?.length) warnings.push('Codex 项目清单不一致，保留项目，详见 disagreement');
+      if (snap.missingSources?.length) issues.push('Codex 已登记的项目来源暂时不可用');
+    }
     if (bin.legacy?.length) warnings.push(agent+' 旧版归档已保留，需人工核对');
     if(plan.targets?.[agent]?.blocked&&!mcp?.conflict)issues.push(agent+' 同步预检受阻');
-    if (!snap || !mcp) warnings.push(agent+' 部分能力未检测到');
+    if (plan.targets?.[agent]?.paused) warnings.push(agent+' 公共分发已暂停');
+    else if (!snap || !mcp) warnings.push(agent+' 部分能力未检测到');
     if (snap?.reliable === false || bin.invalid?.length || mcp?.conflict) issues.push(agent+' 存在异常，请查看分项');
     if (fs.existsSync(map)) {
-      try { agents[agent].sessionsMapped = Object.keys(json(map)).length; } catch (_) {}
+      try {
+        const entries = json(map);
+        agents[agent].sessionsMapped = Object.keys(entries).length;
+        const detail = agents[agent].mappingHealth = inspectMappings(agent,entries);
+        if (agent==='codex') {
+          const api=require(sessions),ctx=api.buildRuntimeContext(agent);
+          const rawCandidates=['transcript.jsonl','原始记录.jsonl','原始记录.jsonl.zst','原始记录.jsonl.gz','对话与上下文.jsonl.zst'];
+          const incomplete=Object.entries(entries).filter(([id,dir])=>{
+            if (!api.validSessionTarget(dir,id,ctx)) return false;
+            return !rawCandidates.some(name=>{
+              const raw=exists(path.join(dir,'context',name));
+              return raw?.isFile() && raw.size > 0;
+            });
+          }).length;
+          agents[agent].incompleteTranscripts=incomplete;
+          if (incomplete) warnings.push('Codex 有 '+incomplete+' 个有效目录缺少非空原始日志副本');
+        }
+        if (detail.missing || detail.conflict) issues.push(agent+' 会话目录缺失 '+detail.missing+' 条，归属或路径冲突 '+detail.conflict+' 条');
+        if (detail.archived) warnings.push(agent+' 随整项目归档 '+detail.archived+' 条，保留原映射');
+        if (detail.unknownOwner) warnings.push(agent+' 旧会话归属待核实 '+detail.unknownOwner+' 条');
+        if (detail.held || detail.pending) warnings.push(agent+' 已保护 '+detail.held+' 条，待复核 '+detail.pending+' 条');
+      } catch (_) { issues.push(agent+' 会话映射核验失败'); }
     }
   }
   let backups = 0;
@@ -80,7 +166,8 @@ function doctor() {
       locks.push(path.basename(f));
     } catch (_) { if (exists(f)) warnings.push(path.basename(f)+' 持有者待核查'); }
   }
-  return {healthy:!issues.length, issues,warnings,agents,pending,backups,locks,
+  return {healthy:!issues.length,backgroundMaintenance:config.backgroundMaintenance === true,
+    issues,warnings,recordedLogs,agents,pending,removals,backups,locks,
     projects:status.diskSharedProjects?.length,sessionTest:self.ok,links:links.count,
     pluginIssues:plugin.issues?.length,pluginWarnings:plugin.warnings?.length};
 }
@@ -370,6 +457,11 @@ const args=process.argv.slice(2);
 const show=v=>console.log(JSON.stringify(v,null,2));
 if(args[0]==='--search'&&args.length===2)show(search(args[1]));
 else if(args[0]==='--assets'&&args.length===1)show(assets());
+else if(args[0]==='--snapshot-skills'&&args.length===1){
+  const {withFileLock}=require(sessions);
+  const result=withFileLock(path.join(tools,'maintenance.lock'),()=>assets(true));
+  show({recorded:result.assets.filter(row=>row.kind==='skills').length});
+}
 else if(args[0]==='--history'&&args.length===1)show(history());
 else if(args[0]==='--versions'&&args.length===2)show(versionCopy(args[1]));
 else if(args[0]==='--restore-version'&&(args.length===3||args.length===4&&args[3]==='--apply'))show(versionCopy(args[1],args[2],args.length===4));
@@ -378,6 +470,7 @@ else if(args[0]==='--last-changes'&&args.length===2){
   show(exists(file)?json(file):{diff:null});
 }
 else if(['--maintain','--background'].includes(args[0])&&args.length<=2){
+  if(args[0]==='--background' && config.backgroundMaintenance !== true) process.exit(0);
   const result=maintain(args[1],args[0]==='--maintain');
   if(args[0]==='--maintain')show(result);
   if(result.errors.length)process.exitCode=2;
@@ -388,5 +481,5 @@ else if (args.length === 1 && args[0] === '--doctor') {
   if (!result.healthy) process.exitCode = 2;
 } else if (args.length === 2 && ['--capture','--changes'].includes(args[0])) {
   console.log(JSON.stringify(changes(args[1],args[0]==='--capture'),null,2));
-} else throw Error('用法：--doctor | --changes 项目名 | --capture 项目名');
+} else throw Error('用法：--doctor | --changes 项目名 | --capture 项目名 | --snapshot-skills | --maintain [项目名]');
 

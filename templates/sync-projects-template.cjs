@@ -99,6 +99,28 @@ function writeJsonAtomic(filePath, data, options = {}) {
   throw lastErr;
 }
 
+// 已存在的配置损坏时必须停用自动写入，避免回退到默认全端名单。
+function readAgentConfig(files) {
+  for (const file of files) {
+    if (!fs.existsSync(file)) continue;
+    try {
+      const cfg = JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+      if (cfg && typeof cfg==='object' && !Array.isArray(cfg) &&
+          (!Object.hasOwn(cfg,'enabledAgents') || (Array.isArray(cfg.enabledAgents) &&
+            cfg.enabledAgents.every(k=>typeof k==='string' && k.trim())))) return cfg;
+    } catch (_) {}
+    return {enabledAgents:[],invalidConfig:true};
+  }
+  return {};
+}
+
+// 仅使用实体的身份。改名不变，同路径换目录后失效。
+function fileIdentity(file) {
+  const st = fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
+  if (!st || st.isSymbolicLink() || (!st.isDirectory() && !st.isFile())) return '';
+  return [st.dev,st.ino,st.birthtimeNs].join('-');
+}
+
 function normalizeWinPath(p) {
   if (!p || typeof p !== 'string') return '';
   return path.resolve(p.replace(/^\\\\\?\\/, '')).replace(/[\\/]+$/, '');
@@ -118,7 +140,7 @@ function normalizeAgentKeyAlias(k) {
 
 // 同步任务可能阻塞事件循环，活进程持锁不依赖计时器续期。
 function withFileLock(lockPath, fn, ctx = {}) {
-  const {lockMaxWaitMs = 1800, lockRetryIntervalMs = 60, lockStaleMs = 10000, jitter = 25} = ctx;
+  const {lockMaxWaitMs = 6000, lockRetryIntervalMs = 60, lockStaleMs = 10000, jitter = 25} = ctx;
   ensureDir(path.dirname(lockPath));
   const deadline = Date.now() + lockMaxWaitMs;
   const token = require('node:crypto').randomUUID();
@@ -163,10 +185,20 @@ function withFileLock(lockPath, fn, ctx = {}) {
       if (inspect()?.token === token) fs.unlinkSync(lockPath);
     }
   } while (Date.now() <= deadline);
-  throw Error('获取文件锁超时 ' + lockPath);
+  const err = Error('获取文件锁超时 ' + lockPath);
+  err.code = 'LOCK_TIMEOUT';
+  throw err;
 }
 
-module.exports = { ensureDir, isSymlinkOrJunction, readJsonSafe, sleepSync, writeJsonAtomic,
+function retentionDays(config) {
+  const raw=process.env.AWO_DELETED_RETENTION_DAYS ?? config.deletedRetentionDays ?? 7;
+  const n=Number(raw);
+  if (!['number','string'].includes(typeof raw) || !Number.isFinite(n) || n<=0 ||
+      !Number.isFinite(new Date(Date.now()+n*86400000).getTime())) throw Error('归档保留期无效，停止写入');
+  return n;
+}
+
+module.exports = { readAgentConfig, retentionDays, fileIdentity, ensureDir, isSymlinkOrJunction, readJsonSafe, sleepSync, writeJsonAtomic,
   withFileLock, normalizeWinPath, samePath, isDesktopProcessRunning, normalizeAgentKeyAlias };
 
 return module.exports;
@@ -224,11 +256,17 @@ function fromAntigravityFolderUri(uri) {
   if (typeof uri !== 'string' || !uri.startsWith('file:///')) return '';
   try {
     let p = decodeURIComponent(uri.slice('file:///'.length));
-    if (/^[a-zA-Z]:/.test(p)) p = p.replace(/\//g, '\\');
+    if (!/^[a-zA-Z]:[\\/]/.test(p)) return '';
+    p = p.replace(/\//g, '\\');
     return normalizeWinPath(p);
   } catch (_) {
     return '';
   }
+}
+
+function extractAntigravityResourceUri(r) {
+  if (!r || typeof r !== 'object') return '';
+  return r.folderUri || r.gitFolder?.folderUri || r.localFolder?.folderUri || '';
 }
 
 /**
@@ -251,14 +289,16 @@ const antigravityAdapter = {
       const fp = path.join(dir, f);
       try {
         const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
-        if (obj && obj.sidecar) continue; // 跳过 系统 sidecar
+        if (obj && obj.sidecar) continue; // 跳过系统 sidecar 虚拟项目
         totalRecords++;
         const resArr =
           obj && obj.projectResources && Array.isArray(obj.projectResources.resources)
             ? obj.projectResources.resources
             : [];
+        if (!resArr.length) reliable=false;
         for (const r of resArr) {
-          const p = fromAntigravityFolderUri(r && r.folderUri);
+          const p = fromAntigravityFolderUri(extractAntigravityResourceUri(r));
+          if (!p) reliable=false;
           if (p) {
             map.set(p.toLowerCase(), {
               id: obj.id || path.basename(f, '.json'),
@@ -271,7 +311,7 @@ const antigravityAdapter = {
         }
       } catch (_) { reliable = false; }
     }
-    return { reliable, projectsByPath: map, totalRecords };
+    return { reliable, corrupt:!reliable, projectsByPath: map, totalRecords };
   },
   registerProject(cfg, projName, projPath) {
     const dir = path.join(cfg.home, '.gemini', 'config', 'projects');
@@ -279,7 +319,7 @@ const antigravityAdapter = {
     const targetUri = toAntigravityFolderUri(projPath);
     const legacyAgyPath = path.join(cfg.projectRoot, 'Antigravity', projName);
 
-    // 若存在指向旧路径 Project/Antigravity/<projName> 的同名项目文件，直接就地修复 folderUri（保留原有 project_id 与会话关联！）
+    // 仅迁移确实指向该项目的旧联接，保留普通散聊入口。
     for (const f of fs.readdirSync(dir)) {
       if (!f.endsWith('.json')) continue;
       const fp = path.join(dir, f);
@@ -287,8 +327,13 @@ const antigravityAdapter = {
         const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
         if (obj && obj.sidecar) continue;
         const resArr = obj?.projectResources?.resources || [];
-        const firstPath = resArr[0] ? fromAntigravityFolderUri(resArr[0].folderUri) : '';
-        if (samePath(firstPath, projPath) || samePath(firstPath, legacyAgyPath)) {
+        if (resArr.length !== 1) continue;
+        const firstPath = resArr[0] ? fromAntigravityFolderUri(extractAntigravityResourceUri(resArr[0])) : '';
+        const legacy = samePath(firstPath,legacyAgyPath) &&
+          fs.lstatSync(path.dirname(legacyAgyPath),{throwIfNoEntry:false})?.isDirectory() &&
+          fs.lstatSync(legacyAgyPath,{throwIfNoEntry:false})?.isSymbolicLink() &&
+          samePath(path.resolve(path.dirname(legacyAgyPath),fs.readlinkSync(legacyAgyPath)),projPath);
+        if (samePath(firstPath,projPath) || legacy) {
           obj.name = projName;
           obj.projectResources = { resources: [{ folderUri: targetUri }] };
           writeJsonAtomic(fp, obj, { skipBackup: true });
@@ -322,10 +367,16 @@ const antigravityAdapter = {
         const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
         if (obj && obj.sidecar) continue;
         const resArr = obj?.projectResources?.resources || [];
-        if (resArr.some((r) => samePath(fromAntigravityFolderUri(r?.folderUri), projPath))) {
+        if (!Array.isArray(resArr)) continue;
+        const keep = resArr.filter(r => !samePath(fromAntigravityFolderUri(extractAntigravityResourceUri(r)),projPath));
+        if (keep.length === resArr.length) continue;
+        if (keep.length) {
+          obj.projectResources.resources = keep;
+          writeJsonAtomic(fp,obj,{skipBackup:true});
+        } else {
           fs.unlinkSync(fp);
-          removed = true;
         }
+        removed = true;
       } catch (_) {}
     }
     return removed;
@@ -350,70 +401,101 @@ const { isDesktopProcessRunning, normalizeWinPath, samePath, writeJsonAtomic } =
  * 2. Codex 适配器：state_5.sqlite + .codex-global-state.json + .codex-global-state.sqlite
  */
 
+function dropRoots(projects, target, removedIds) {
+  let changed = false;
+  for (const [id,info] of Object.entries(projects)) {
+    if (!Array.isArray(info?.rootPaths)) continue;
+    const keep = info.rootPaths.filter(p => !samePath(p,target));
+    if (keep.length === info.rootPaths.length) continue;
+    if (keep.length) info.rootPaths = keep;
+    else {
+      delete projects[id];
+      if (removedIds) removedIds.add(id);
+    }
+    changed = true;
+  }
+  return changed;
+}
+
 const codexAdapter = {
   key: 'codex',
   isInstalled(cfg) {
     const codexHome = process.env.CODEX_HOME || path.join(cfg.home, '.codex');
     return fs.existsSync(codexHome);
   },
-  readProjects(cfg) {
-    const codexHome = process.env.CODEX_HOME || path.join(cfg.home, '.codex');
-    const gsJsonPath = path.join(codexHome, '.codex-global-state.json');
-    const state5Path = path.join(codexHome, 'state_5.sqlite');
-    const map = new Map();
-
-    // 优先只读读取 .codex-global-state.json（与桌面侧栏 UI 直接对应，且零锁冲突）
-    let readOk = false, partial = false;
-    if (fs.existsSync(gsJsonPath)) {
-      try {
-        const gs = JSON.parse(fs.readFileSync(gsJsonPath, 'utf8'));
-        const lp = gs['local-projects'] || {};
-        readOk = true;
-        for (const [id, info] of Object.entries(lp)) {
-          const rp = Array.isArray(info?.rootPaths) ? info.rootPaths[0] : '';
-          if (rp) {
-            const norm = normalizeWinPath(rp);
-            map.set(norm.toLowerCase(), { id, name: info.name || path.basename(norm), path: norm });
-          }
-        }
-      } catch (_) { partial = true; }
+  readProjects(cfg, verifyRemoval = false) {
+    const home = process.env.CODEX_HOME || path.join(cfg.home,'.codex');
+    const map = new Map(), bySource = {}, sourceMaps = {}, sources = [];
+    const files = {json:'.codex-global-state.json',main:'state_5.sqlite',sidebar:'.codex-global-state.sqlite'};
+    let corrupt = false;
+    let legacyJsonMigrated = false;
+    function add(key,id,root,name) {
+      if (typeof root !== 'string' || !path.isAbsolute(root)) throw Error('项目路径异常');
+      const norm=normalizeWinPath(root), index=norm.toLowerCase();
+      bySource[key].add(index);
+      if (!sourceMaps[key].has(index)) sourceMaps[key].set(index,{id,name:name||path.basename(norm),path:norm});
     }
-
-    if (fs.existsSync(state5Path)) {
-      try {
-        const { DatabaseSync } = require('node:sqlite');
-        const tmp = path.join(os.tmpdir(), `awo-cdx-proj-${process.pid}-${Date.now()}.sqlite`);
-        fs.copyFileSync(state5Path, tmp);
-        for (const ext of ['-wal', '-shm']) {
-          if (fs.existsSync(state5Path + ext)) fs.copyFileSync(state5Path + ext, tmp + ext);
-        }
-        const db = new DatabaseSync(tmp, { readOnly: true });
-        try {
-          const rows = db
-            .prepare(
-              'SELECT p.id, p.name, r.path FROM projects p JOIN project_roots r ON p.id = r.project_id'
-            )
-            .all();
-          readOk = true;
-          for (const r of rows) {
-            if (!r.path) continue;
-            const norm = normalizeWinPath(r.path);
-            if (!map.has(norm.toLowerCase())) {
-              map.set(norm.toLowerCase(), { id: r.id, name: r.name, path: norm });
-            }
-          }
-        } finally {
-          db.close();
-          for (const ext of ['', '-wal', '-shm']) {
-            try {
-              if (fs.existsSync(tmp + ext)) fs.unlinkSync(tmp + ext);
-            } catch (_) {}
-          }
-        }
-      } catch (_) { partial = true; }
+    function roots(key,list) {
+      if (!list || typeof list!=='object' || Array.isArray(list)) throw Error('项目清单形态异常');
+      for (const [id,info] of Object.entries(list)) {
+        if (!Array.isArray(info?.rootPaths) || !info.rootPaths.length) throw Error('项目根目录列表异常');
+        for (const root of info.rootPaths) add(key,id,root,info.name);
+      }
     }
-
-    return { reliable: readOk && !partial, projectsByPath: map, totalRecords: map.size };
+    function query(key,db) {
+      if (key==='main') {
+        for(const r of db.prepare('SELECT p.id, p.name, r.path FROM projects p JOIN project_roots r ON p.id=r.project_id').all())
+          add(key,r.id,r.path,r.name);
+      } else {
+        const rows=db.prepare("SELECT value FROM settings WHERE key='local-projects'").all();
+        if (!rows.length) throw Error('侧栏尚未就绪');
+        for (const row of rows) roots(key,JSON.parse(row.value));
+      }
+    }
+    for (const [key,leaf] of Object.entries(files)) {
+      const file=path.join(home,leaf);
+      if (!fs.existsSync(file)) continue;
+      sources.push(key);
+      if (key==='sidebar' && !verifyRemoval) continue;
+      bySource[key]=new Set();
+      sourceMaps[key]=new Map();
+      try {
+        if (!fs.lstatSync(file).isFile()) throw Error('清单文件类型异常');
+        if (key==='json') {
+          const obj=JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+          if (Array.isArray(obj?.['electron-completed-local-data-migration-ids']) &&
+              obj['electron-completed-local-data-migration-ids'].some(x=>typeof x==='string' && x.includes('local-projects'))) {
+            legacyJsonMigrated = true;
+          }
+          if (!Object.hasOwn(obj,'local-projects') && !cfg.codexSources?.includes('json')) continue;
+          roots(key,obj['local-projects']);
+        } else if (key==='main' && !verifyRemoval && cfg.codexSnapshot?.file===file) {
+          query(key,cfg.codexSnapshot.db);
+        } else {
+          const tmp=path.join(os.tmpdir(),'awo-codex-'+crypto.randomUUID()+'.sqlite');
+          try {
+            for (const ext of ['','-wal','-shm']) if (!ext || fs.existsSync(file+ext))
+              fs.copyFileSync(file+ext,tmp+ext,fs.constants.COPYFILE_EXCL);
+            const db=new (require('node:sqlite').DatabaseSync)(tmp,{readOnly:true});
+            try {query(key,db);} finally {db.close();}
+          } finally {
+            for(const ext of ['','-wal','-shm']) try {fs.unlinkSync(tmp+ext);} catch (_) {}
+          }
+        }
+      } catch (_) {corrupt=true;}
+    }
+    const absent=(cfg.codexSources||[]).filter(k=>!sources.includes(k));
+    if (absent.length) corrupt=true;
+    // 新版 Codex 完成 local-projects 迁移后仅写双 SQLite，不再持续更新旧 JSON；双 SQLite 均存在时以 SQLite 为权威源。
+    const useSqliteOnly = legacyJsonMigrated && sources.includes('main') && sources.includes('sidebar');
+    const activeSources = useSqliteOnly ? Object.keys(sourceMaps).filter(k=>k!=='json') : Object.keys(sourceMaps);
+    for (const key of activeSources) {
+      for (const [index,entry] of sourceMaps[key].entries()) {
+        if (!map.has(index)) map.set(index,entry);
+      }
+    }
+    return {reliable:!corrupt && activeSources.length>0,corrupt,projectsByPath:map,
+      totalRecords:map.size,sources,activeSources,legacyJsonMigrated:useSqliteOnly,bySource,absent};
   },
   registerProject(cfg, projName, projPath) {
     const codexHome = process.env.CODEX_HOME || path.join(cfg.home, '.codex');
@@ -460,7 +542,7 @@ const codexAdapter = {
       const gs = JSON.parse(fs.readFileSync(gsJsonPath, 'utf8'));
       gs['local-projects'] = gs['local-projects'] || {};
       const found = Object.values(gs['local-projects']).find(
-        (p) => Array.isArray(p?.rootPaths) && samePath(p.rootPaths[0], normPath)
+        (p) => Array.isArray(p?.rootPaths) && p.rootPaths.some(r=>samePath(r,normPath))
       );
       if (found) {
         actualUiId = found.id;
@@ -489,7 +571,7 @@ const codexAdapter = {
         if (lpRow) {
           const lpObj = JSON.parse(lpRow.value || '{}');
           const existsInDb = Object.values(lpObj).some(
-            (p) => Array.isArray(p?.rootPaths) && samePath(p.rootPaths[0], normPath)
+            (p) => Array.isArray(p?.rootPaths) && p.rootPaths.some(r=>samePath(r,normPath))
           );
           if (!existsInDb) {
             lpObj[actualUiId] = {
@@ -555,15 +637,17 @@ const codexAdapter = {
       const { DatabaseSync } = require('node:sqlite');
       const db = new DatabaseSync(state5Path);
       try {
-        const hits = db
-          .prepare('SELECT project_id, path FROM project_roots')
-          .all()
-          .filter((r) => samePath(r.path, normPath));
-        for (const h of hits) {
-          db.prepare('DELETE FROM project_roots WHERE project_id = ?').run(h.project_id);
-          db.prepare('DELETE FROM projects WHERE id = ?').run(h.project_id);
-          removed = true;
-        }
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const hits = db.prepare('SELECT project_id,path FROM project_roots').all()
+            .filter(r => samePath(r.path,normPath));
+          for (const hit of hits) {
+            db.prepare('DELETE FROM project_roots WHERE project_id = ? AND path = ?').run(hit.project_id,hit.path);
+            db.prepare('DELETE FROM projects WHERE id = ? AND NOT EXISTS (SELECT 1 FROM project_roots WHERE project_id = ?)').run(hit.project_id,hit.project_id);
+            removed = true;
+          }
+          db.exec('COMMIT');
+        } catch (e) { db.exec('ROLLBACK'); throw e; }
       } finally {
         db.close();
       }
@@ -573,14 +657,10 @@ const codexAdapter = {
     if (fs.existsSync(gsJsonPath)) {
       const gs = JSON.parse(fs.readFileSync(gsJsonPath, 'utf8'));
       const lp = gs['local-projects'] || {};
-      for (const [id, info] of Object.entries(lp)) {
-        if (Array.isArray(info?.rootPaths) && samePath(info.rootPaths[0], normPath)) {
-          delete lp[id];
-          removedUiIds.add(id);
-          removed = true;
-        }
+      if (dropRoots(lp,normPath)) {
+        writeJsonAtomic(gsJsonPath,gs,{skipBackup:true});
+        removed = true;
       }
-      if (removedUiIds.size > 0) writeJsonAtomic(gsJsonPath, gs, { skipBackup: true });
     }
 
     const gsDbPath = path.join(codexHome, '.codex-global-state.sqlite');
@@ -593,16 +673,8 @@ const codexAdapter = {
           .get();
         if (lpRow) {
           const lpObj = JSON.parse(lpRow.value || '{}');
-          let dirty = false;
-          for (const [id, info] of Object.entries(lpObj)) {
-            if (Array.isArray(info?.rootPaths) && samePath(info.rootPaths[0], normPath)) {
-              delete lpObj[id];
-              removedUiIds.add(id);
-              dirty = true;
-              removed = true;
-            }
-          }
-          if (dirty) {
+          if (dropRoots(lpObj,normPath,removedUiIds)) {
+            removed = true;
             db.prepare("UPDATE settings SET value = ? WHERE scope = ? AND key = 'local-projects'").run(
               JSON.stringify(lpObj),
               lpRow.scope
@@ -662,14 +734,16 @@ const claudeAdapter = {
     if (!fs.existsSync(fp)) return { reliable: false, projectsByPath: map, totalRecords: 0 };
     try {
       const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      const projs = obj && typeof obj.projects === 'object' ? obj.projects : {};
+      const projs=obj?.projects ?? {};
+      if (!obj || Array.isArray(obj) || typeof obj!=='object' || typeof projs!=='object' ||
+          Array.isArray(projs) || obj.projects===null) throw Error('项目清单异常');
       for (const k of Object.keys(projs)) {
         const norm = normalizeWinPath(k);
         if (norm) map.set(norm.toLowerCase(), { id: norm, name: path.basename(norm), path: norm });
       }
       return { reliable: true, projectsByPath: map, totalRecords: map.size };
     } catch (_) {
-      return { reliable: false, projectsByPath: map, totalRecords: 0 };
+      return { reliable: false, corrupt:true, projectsByPath: map, totalRecords: 0 };
     }
   },
   registerProject(cfg, _projName, projPath) {
@@ -737,9 +811,10 @@ const deepseekHarnessAdapter = {
     if (!fs.existsSync(fp)) return { reliable: false, projectsByPath: map, totalRecords: 0 };
     try {
       const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      const wsTable = obj?.tables?.workspaces || {};
+      const wsTable = obj?.tables?.workspaces;
+      if (!wsTable || typeof wsTable!=='object' || Array.isArray(wsTable)) throw Error('工作区清单异常');
       for (const [id, info] of Object.entries(wsTable)) {
-        if (!info || !info.path) continue;
+        if (typeof info?.path!=='string' || !path.isAbsolute(info.path)) throw Error('工作区路径异常');
         const norm = normalizeWinPath(info.path);
         map.set(norm.toLowerCase(), {
           id,
@@ -749,7 +824,7 @@ const deepseekHarnessAdapter = {
       }
       return { reliable: true, projectsByPath: map, totalRecords: map.size };
     } catch (_) {
-      return { reliable: false, projectsByPath: map, totalRecords: 0 };
+      return { reliable: false, corrupt:true, projectsByPath: map, totalRecords: 0 };
     }
   },
   registerProject(cfg, projName, projPath) {
@@ -843,6 +918,65 @@ module.exports = { deepseekHarnessAdapter };
 return module.exports;
 })();
 
+const awo_core_retirelinks = (() => {
+const module = { exports: {} };
+'use strict';
+// 仅处理迁移工具创建的三种旧入口布局。归档标记由调用方严格校验。
+const fs = require('node:fs');
+const path = require('node:path');
+const {execFileSync} = require('node:child_process');
+const buckets = ['Codex', 'Antigravity', 'Workbuddy AI'];
+const stat = file => fs.lstatSync(file, {throwIfNoEntry:false, bigint:true});
+
+function candidate(cfg, bucket, name, dest) {
+  if (!cfg.bucketLower.has(bucket.toLowerCase()) || stat(dest)) return;
+  const parent = path.join(cfg.projectRoot, bucket);
+  if (!stat(parent)?.isDirectory()) return;
+  const file = path.join(parent, name);
+  const before = stat(file);
+  if (!before?.isSymbolicLink()) return;
+  const target = fs.readlinkSync(file);
+  if (!path.isAbsolute(target) || path.relative(target,dest) !== '') return;
+  // Node 将符号链接和目录联接都标为 isSymbolicLink，额外确认 Windows 类型。
+  const type = execFileSync('powershell.exe', ['-NoProfile','-NonInteractive','-Command',
+    '(Get-Item -LiteralPath $env:AWO_CHECK_LINK -Force -ErrorAction Stop).LinkType'],
+    {windowsHide:true,timeout:5000,encoding:'utf8',env:{...process.env,AWO_CHECK_LINK:file}});
+  if (type.trim() !== 'Junction') return;
+  const after = stat(file);
+  if (!after?.isSymbolicLink() || before.ino !== after.ino || before.dev !== after.dev ||
+      !stat(parent)?.isDirectory() || fs.readlinkSync(file) !== target || stat(dest)) return;
+  return file;
+}
+
+function retireLinks(cfg, archive, apply, logInfo) {
+  const result = {links:[], errors:[]};
+  if (process.platform !== 'win32') return result;
+  const {meta,dest,src} = archive;
+  const name = meta.projectName;
+  if (!Number.isFinite(Date.parse(meta.deletedDetectedAt)) ||
+      !(Date.parse(meta.purgeAfter) > Date.parse(meta.deletedDetectedAt))) return result;
+  for (const bucket of buckets) {
+    try {
+      const file = candidate(cfg, bucket, name, dest);
+      if (!file) continue;
+      if (apply) {
+        // 只解除单个已核实的联接，绝不遍历或递归删除。
+        fs.unlinkSync(file);
+        logInfo(cfg, '已解除归档项目旧联接 ' + file + ' -> ' + dest + ' 归档 ' + path.basename(src));
+      }
+      result.links.push({file,target:dest,archive:path.basename(src),removed:apply});
+    } catch (e) {
+      result.errors.push({bucket,name,error:e.code || e.message});
+      if (apply) logInfo(cfg, '归档旧联接留待复查 ' + bucket + '/' + name + ' ' + e.message);
+    }
+  }
+  return result;
+}
+module.exports = {retireLinks};
+
+return module.exports;
+})();
+
 
 /**
  * 跨 Agent 顶层共享项目双向自动注册 + 整项目级“一处删、全局归档 7 天后清理”引擎（v3.5）
@@ -854,7 +988,7 @@ return module.exports;
  *      - 通过 _tools\project-registry.json 记录每个共享项目在各指定 Agent 中的上次已注册状态
  *      - 若某共享项目此前已在 Agent X 完成注册，而本次检测到用户已在 Agent X 中将该“项目”删除：
  *        ① 同端间隔至少 60 秒再次确认后将 <HUB_ROOT>\Project\<项目名> 整目录移入 <HUB_ROOT>\Project\_archive\deleted-projects\<时间戳>_<项目名>（写入 .deleted-project-meta.json）
- *        ② 同步从其余所有指定 Agent 的项目侧栏中移除该项目条目，保持多端视图 100% 一致
+ *        ② 同步从其余所有指定 Agent 的项目侧栏中移除该项目条目，未完成项留待后续同步重试
  *      - _archive\deleted-projects\ 中超过 7 天（deletedRetentionDays）的项目自动彻底物理删除释放磁盘空间
  *   4. 进程锁安全：Codex 主界面或 DeepSeek Harness 正在运行时，若需改写其底层库但遇到 BUSY/进程占用，自动记入待同步队列并在客户端空闲/下次 Hook 时补齐，绝不损坏数据库。
  *
@@ -867,10 +1001,10 @@ return module.exports;
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { ensureDir, isSymlinkOrJunction, sleepSync, writeJsonAtomic, normalizeWinPath, withFileLock: lock } = awo_core_common;
+const { readAgentConfig, retentionDays, fileIdentity, ensureDir, isSymlinkOrJunction, sleepSync, writeJsonAtomic, normalizeWinPath, withFileLock: lock } = awo_core_common;
 
 const events=awo_core_events;
-const SCRIPT_VERSION = '3.5.0';
+const SCRIPT_VERSION = '3.5.5';
 
 
 function readStateJsonStrict(filePath, fallback = {}) {
@@ -910,7 +1044,7 @@ function readStateJsonStrict(filePath, fallback = {}) {
   }
 }
 
-function withFileLock(lockPath, fn, maxWaitMs = 1800) {
+function withFileLock(lockPath, fn, maxWaitMs = 6000) {
   return lock(lockPath, fn, { lockMaxWaitMs: maxWaitMs, jitter: 20 });
 }
 function loadProjectSyncConfig() {
@@ -923,23 +1057,14 @@ function loadProjectSyncConfig() {
     path.join(__dirname, 'awo-config.json'),
   ].filter(Boolean);
 
-  let raw = {};
-  for (const c of candidates) {
-    try {
-      if (fs.existsSync(c)) {
-        raw = JSON.parse(fs.readFileSync(c, 'utf8').replace(/^\uFEFF/, ''));
-        break;
-      }
-    } catch (_) {}
-  }
+  const raw = readAgentConfig(candidates);
+  if (raw.invalidConfig) throw Error('项目配置异常，保留原数据');
 
   const projectRoot = envRoot || raw.projectRoot || path.join((path.basename(__dirname) === '_tools' ? path.resolve(__dirname, '../..') : path.join(require('node:os').homedir(), 'AgentHub')), 'Project');
   const enabledAgents = Array.isArray(raw.enabledAgents)
     ? raw.enabledAgents.map((s) => String(s).toLowerCase())
     : ['antigravity', 'codex', 'claude', 'deepseekharness'];
-  const deletedRetentionDays = Number(
-    process.env.AWO_DELETED_RETENTION_DAYS || raw.deletedRetentionDays || 7
-  );
+  const deletedRetentionDays = retentionDays(raw);
   const projectDeletePolicy = raw.projectDeletePolicy || 'any-agent-archive';
   const reservedDirs = new Set([
     '_tools',
@@ -1058,10 +1183,20 @@ function readArchive(cfg, name) {
   return {src, dest, meta};
 }
 
+// 只在项目退役或恢复时记录边界，供旧窗口与会话复核识别同名新项目。
+function markProject(registry, name, action) {
+  const key = name.toLowerCase();
+  registry.lifecycle = Object.assign(Object.create(null),registry.lifecycle);
+  registry.lifecycle[key] = {action,at:Date.now(),token:require('node:crypto').randomUUID()};
+}
+
 function restoreProject(cfg, name, apply) {
-  const {src, dest} = readArchive(cfg, name);
+  const {src, dest, meta} = readArchive(cfg, name);
   if (fs.lstatSync(dest, {throwIfNoEntry:false})) throw Error('原路径已占用，拒绝覆盖');
   if (apply) {
+    const registry = readStateJsonStrict(cfg.registryFile,{projects:{}});
+    markProject(registry,meta.projectName,'restored');
+    writeJsonAtomic(cfg.registryFile,registry);
     fs.renameSync(src, dest);
     try { fs.unlinkSync(path.join(dest, '.deleted-project-meta.json')); }
     catch (e) { fs.renameSync(dest, src); throw e; }
@@ -1088,7 +1223,8 @@ function purgeExpiredDeletedProjects(cfg) {
     const start = Date.parse(meta.deletedDetectedAt);
     const end = Date.parse(meta.purgeAfter);
     const stamp = e.name.slice(0,24).replace(/T(\d\d)-(\d\d)-(\d\d)-/, 'T$1:$2:$3.');
-    if (!(Date.parse(stamp) <= start && now - Date.parse(stamp) >= maxAgeMs)) continue;
+    const parsedStamp = Date.parse(stamp);
+    if (!(Number.isFinite(parsedStamp) && Number.isFinite(start) && Math.abs(start - parsedStamp) < 60000 && now - parsedStamp >= maxAgeMs)) continue;
     if (Number.isFinite(start) && end > start && now >= end && now - start >= maxAgeMs) {
       fs.rmSync(full, { recursive: true, force: true });
       events.record(cfg.toolsDir,'purge-project',null,e.name);
@@ -1101,16 +1237,22 @@ function purgeExpiredDeletedProjects(cfg) {
 
 function archiveEntireSharedProject(cfg, projName, projPath, deletedByAgent) {
   checkArchiveRoot(cfg);
+  if (!validProject(cfg,projName) || !fs.lstatSync(projPath).isDirectory()) throw Error('项目路径异常');
   if (fs.lstatSync(path.join(projPath, '.deleted-project-meta.json'), {throwIfNoEntry:false}))
     throw Error('项目内已有归档标记，停止归档');
   ensureDir(cfg.deletedProjectsDir);
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const stamp = nowIso.replace(/[:.]/g, '-');
   let dest = path.join(cfg.deletedProjectsDir, `${stamp}_${projName}`);
   let seq = 1;
   while (fs.existsSync(dest)) {
     dest = path.join(cfg.deletedProjectsDir, `${stamp}_${seq++}_${projName}`);
   }
 
+  const purgeAfter = new Date(
+    nowMs + cfg.deletedRetentionDays * 24 * 60 * 60 * 1000
+  ).toISOString();
   try {
     fs.renameSync(projPath, dest);
   } catch (err) {
@@ -1122,10 +1264,6 @@ function archiveEntireSharedProject(cfg, projName, projPath, deletedByAgent) {
     throw err;
   }
 
-  const nowIso = new Date().toISOString();
-  const purgeAfter = new Date(
-    Date.now() + cfg.deletedRetentionDays * 24 * 60 * 60 * 1000
-  ).toISOString();
   try {
     writeJsonAtomic(
       path.join(dest, '.deleted-project-meta.json'),
@@ -1152,28 +1290,137 @@ function archiveEntireSharedProject(cfg, projName, projPath, deletedByAgent) {
   return { projectName: projName, deletedByAgent, archivedTo: dest, purgeAfter };
 }
 
+
+const {retireLinks} = awo_core_retirelinks;
+
+function archivedLinks(cfg, apply, only) {
+  checkArchiveRoot(cfg);
+  const result = {links:[], errors:[]};
+  if (!fs.existsSync(cfg.deletedProjectsDir)) return result;
+  for (const name of only ? [only] : fs.readdirSync(cfg.deletedProjectsDir)) {
+    let archive;
+    try { archive = readArchive(cfg, name); }
+    catch (e) { if (only) throw e; continue; }
+    const report = retireLinks(cfg, archive, apply, logInfo);
+    result.links.push(...report.links);
+    result.errors.push(...report.errors);
+  }
+  return result;
+}
+
+function removalStatus(registry) {
+  return Object.entries(registry.projects)
+    .filter(([,v]) => v.removing?.length)
+    .map(([name,v]) => ({name,agents:v.removing}));
+}
+
+function validProject(cfg, name) {
+  return typeof name === 'string' && name && !/^[.]|[\\/:*?"<>|\x00-\x1f]|[. ]$/.test(name) &&
+    !cfg.bucketLower.has(name.toLowerCase()) && !cfg.reservedLower.has(name.toLowerCase());
+}
+
+// 先保存逐端任务，再操作客户端。归档后意外中断时，原有项目记录也可用于下轮补偿。
+function queueRemoval(cfg, registry, name, adapters, source) {
+  const entry = registry.projects[name];
+  if (!entry.removing) {
+    markProject(registry,name,'removed');
+    const agents = new Set([...Object.keys(entry.registeredIn || {}), ...Object.keys(entry.offline || {}), ...adapters.map(a=>a.key)]);
+    entry.removing = [...agents].filter(k => k !== source && cfg.enabledAgents.includes(k) && Object.hasOwn(ADAPTERS,k));
+    entry.pending = {};
+    writeJsonAtomic(cfg.registryFile, registry);
+  }
+}
+
+function retryRemoval(cfg, registry, name, adapters, actions) {
+  const entry = registry.projects[name];
+  if (!validProject(cfg,name) || !Array.isArray(entry.removing)) return;
+  const target = path.join(cfg.projectRoot,name);
+  if (entry.path !== target) return;
+  const key = normalizeWinPath(target).toLowerCase();
+  for (const ad of adapters) {
+    if (!entry.removing.includes(ad.key)) continue;
+    try {
+      if (fs.lstatSync(target,{throwIfNoEntry:false})) return;
+      const before = ad.readProjects(cfg, true);
+      if (!before.reliable) continue;
+      if (before.projectsByPath.has(key)) {
+        if (fs.lstatSync(target,{throwIfNoEntry:false})) return;
+        if (!ad.unregisterProject(cfg,target)) continue;
+        const after = ad.readProjects(cfg, true);
+        if (!after.reliable || after.projectsByPath.has(key)) continue;
+        actions.push({project:name,agent:ad.key});
+      }
+      entry.removing = entry.removing.filter(k => k !== ad.key);
+    } catch (err) {
+      logInfo(cfg, '项目入口移除留待重试 ' + ad.key + ' / ' + name + ' ' + err.message);
+    }
+  }
+  if (!entry.removing.length) delete registry.projects[name];
+}
+
+// 显式归档只处理用户指名的一个真实顶层目录，不顺带处理其他项目或过期归档。
+function archiveByName(cfg, name, apply) {
+  if (cfg.projectDeletePolicy !== 'any-agent-archive' || !validProject(cfg,name))
+    throw Error('项目名或归档策略不允许');
+  const item = listDiskSharedProjects(cfg).find(p=>p.name===name);
+  if (!item || !fs.lstatSync(item.path).isDirectory()) throw Error('找不到指定的顶层共享项目');
+  checkArchiveRoot(cfg);
+  const preview = {name,path:item.path,retentionDays:cfg.deletedRetentionDays,agents:cfg.enabledAgents};
+  if (!apply) return {...preview,applied:false};
+  const registry = readStateJsonStrict(cfg.registryFile, {projects:{}});
+  registry.projects = Object.assign(Object.create(null),registry.projects);
+  const adapters = cfg.enabledAgents.map(k=>ADAPTERS[k]).filter(a=>a && a.isInstalled(cfg));
+  if (!Object.hasOwn(registry.projects,name) || registry.projects[name].removing)
+    registry.projects[name] = {registeredIn:{}};
+  registry.projects[name].path = item.path;
+  writeJsonAtomic(cfg.registryFile, registry);
+  const archived = archiveEntireSharedProject(cfg,name,item.path,'manual');
+  if (!archived) throw Error('项目被占用，未归档');
+  queueRemoval(cfg,registry,name,adapters,'manual');
+  const unregisteredFromPeers = [];
+  retryRemoval(cfg,registry,name,adapters,unregisteredFromPeers);
+  writeJsonAtomic(cfg.registryFile,registry);
+  const retired = archivedLinks(cfg,true,path.basename(archived.archivedTo));
+  return {...preview,applied:true,archived,unregisteredFromPeers,removals:removalStatus(registry),retired};
+}
+
 function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
   const registry = readOnlyStatus
     ? (fs.existsSync(cfg.registryFile) ? JSON.parse(fs.readFileSync(cfg.registryFile,'utf8').replace(/^\uFEFF/,'')) : {projects:{}})
     : readStateJsonStrict(cfg.registryFile, { projects: {} });
-  if (!registry.projects || typeof registry.projects !== 'object') registry.projects = {};
+  registry.projects = Object.assign(Object.create(null),registry.projects);
 
-  const activeAdapters = cfg.enabledAgents
-    .map((k) => ADAPTERS[k])
-    .filter((ad) => ad && ad.isInstalled(cfg));
-
+  const beforeSync=readOnlyStatus ? '' : JSON.stringify(registry);
+  cfg.codexSources=Array.isArray(registry.codexSources) ? registry.codexSources : [];
+  const diskProjects=listDiskSharedProjects(cfg);
+  const originalEntries=new Map(diskProjects.map(p=>[p.name,JSON.stringify(registry.projects[p.name])]));
+  const activeAdapters = cfg.enabledAgents.map(k=>ADAPTERS[k]).filter(ad=>ad && ad.isInstalled(cfg));
   const agentSnapshots = {};
   for (const ad of activeAdapters) {
-    agentSnapshots[ad.key] = ad.readProjects(cfg);
+    let snap=ad.readProjects(cfg,readOnlyStatus);
+    if (ad.key==='codex' && !readOnlyStatus && snap.reliable) {
+      // 普通同步复用本轮主库快照。疑似删除时另取新副本核对全部清单。
+      if (diskProjects.some(p=>registry.projects[p.name]?.registeredIn?.codex &&
+          !snap.projectsByPath.has(normalizeWinPath(p.path).toLowerCase()))) snap=ad.readProjects(cfg,true);
+      if (snap.reliable) registry.codexSources=snap.sources;
+    }
+    agentSnapshots[ad.key]=snap;
   }
-
-  const diskProjects = listDiskSharedProjects(cfg);
 
   if (readOnlyStatus) {
     const perAgent = {};
     for (const [k, snap] of Object.entries(agentSnapshots)) {
       perAgent[k] = {
         reliable: snap.reliable,
+        ...(k==='codex' ? {missingSources:snap.absent,
+          ...(snap.legacyJsonMigrated ? {legacyJsonMigrated:true} : {}),
+          sourceCounts:Object.fromEntries(Object.entries(snap.bySource).map(([source,paths])=>
+            [source,diskProjects.filter(p=>paths.has(normalizeWinPath(p.path).toLowerCase())).length])),
+          disagreement:diskProjects.filter(p=>{
+            const key=normalizeWinPath(p.path).toLowerCase();
+            const sets=(snap.activeSources || Object.keys(snap.bySource)).map(s=>snap.bySource[s]).filter(Boolean);
+            return snap.projectsByPath.has(key) && sets.some(set=>!set.has(key));
+          }).map(p=>p.name)} : {}),
         registeredSharedProjects: diskProjects
           .filter((p) => snap.projectsByPath.has(normalizeWinPath(p.path).toLowerCase()))
           .map((p) => p.name),
@@ -1186,13 +1433,45 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
       projectDeletePolicy: cfg.projectDeletePolicy,
       deletedRetentionDays: cfg.deletedRetentionDays,
       confirmSeconds: cfg.confirmSeconds,
+      removals: removalStatus(registry),
       pending: Object.entries(registry.projects).filter(([,v]) => Object.keys(v.pending || {}).length).map(([name,v]) => ({name, missingSince:v.pending})),
       diskSharedProjects: diskProjects.map((p) => p.name),
       perAgent,
     };
   }
 
-  // 1. 先清理已满 7 天的 deleted-projects
+  // 客户端消失、禁用、清单损坏后，回归时只能重新登记，不能继承旧删除依据。
+  const suspended = new Set();
+  // 安装目录被替换，即便两次检查之间没看见空表，也应先从磁盘重新登记。
+  const homes = {claude:path.join(cfg.home,'.claude'),antigravity:path.join(cfg.home,'.gemini','config'),
+    codex:process.env.CODEX_HOME || path.join(cfg.home,'.codex'),
+    deepseekharness:process.env.DSH_HOME || path.join(cfg.home,'.dsh')};
+  const previousHomes = registry.clientHomes || {};
+  registry.clientHomes = Object.fromEntries(activeAdapters.map(ad=>[ad.key,fileIdentity(homes[ad.key])]));
+  const changed = new Set(activeAdapters.filter(ad=>Object.hasOwn(previousHomes,ad.key) &&
+    previousHomes[ad.key] !== registry.clientHomes[ad.key]).map(ad=>ad.key));
+  for (const proj of diskProjects) {
+    const entry = registry.projects[proj.name];
+    const identity = fileIdentity(proj.path);
+    if (!identity) throw Error('项目目录变化，停止本轮同步');
+    const previous = entry?.identity || Object.values(entry?.pending || {})[0]?.identity;
+    if (entry?.removing || (previous && previous !== identity)) {
+      if (!entry.removing) markProject(registry,proj.name,'replaced');
+      delete registry.projects[proj.name];
+      continue;
+    }
+    for (const key of Object.keys(entry?.registeredIn || {})) {
+      if (agentSnapshots[key]?.reliable && !changed.has(key)) continue;
+      entry.offline ||= {};
+      entry.offline[key] = true;
+      delete entry.registeredIn[key];
+      if (entry.pending) delete entry.pending[key];
+      suspended.add(key);
+    }
+  }
+  if (suspended.size) writeJsonAtomic(cfg.registryFile,registry);
+  const retired = archivedLinks(cfg,true);
+  // 先核对历史联接再按保留期清理。
   const purgedExpiredProjects = purgeExpiredDeletedArchivesWrapper(cfg);
 
   const archivedProjects = [];
@@ -1200,17 +1479,57 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
   const unregisteredFromPeers = [];
 
   // 2. 检测“客户端删除项目”事件（选项 A：任意一个已注册客户端中删除该项目 -> 整项目归档 7 天 + 从其余客户端移除）
+  // 熔断保护：在逐项目判定前，按客户端统计共享项目可见情况。
+  // 若某端先前已登记至少一个共享项目而本次观测到的共享项目全空（即使仍残留非共享目录），
+  // 疑似卸载、重装或配置重置，直接熔断跳过该端删除判定；
+  // 多项同时消失需要复核，正常单项目移除沿用原来的等待期。
+  const agentCircuitOpen = new Set();
+  const partialLoss = new Set();
+  if (cfg.projectDeletePolicy === 'any-agent-archive') {
+    for (const ad of activeAdapters) {
+      const snap = agentSnapshots[ad.key];
+      if (!snap.reliable) continue;
+      let registeredCount = 0;
+      let visibleSharedCount = 0;
+      for (const proj of diskProjects) {
+        const regEntry = registry.projects[proj.name];
+        if (!regEntry?.registeredIn?.[ad.key]) continue;
+        registeredCount++;
+        const normLower = normalizeWinPath(proj.path).toLowerCase();
+        if (snap.projectsByPath.has(normLower)) visibleSharedCount++;
+      }
+      // 部分恢复与主动批量删除难以区分，保留现场等明确指令。
+      if (visibleSharedCount && registeredCount-visibleSharedCount>=2) partialLoss.add(ad.key);
+      if (registeredCount > 0 && visibleSharedCount === 0) {
+        agentCircuitOpen.add(ad.key);
+        // 清除旧基准，防止重置后的部分回填被下一轮误判为主动删除。
+        for (const proj of diskProjects) {
+          const entry = registry.projects[proj.name];
+          if (entry?.registeredIn) delete entry.registeredIn[ad.key];
+          if (entry?.pending) delete entry.pending[ad.key];
+        }
+        logInfo(
+          cfg,
+          `[熔断保护] ${ad.key} 先前登记 ${registeredCount} 个共享项目，本次可见共享项目全空（0/${registeredCount}），疑似卸载或配置重置，已跳过整项目归档与跨端删除`
+        );
+      }
+    }
+  }
+
+  if (agentCircuitOpen.size) writeJsonAtomic(cfg.registryFile,registry);
   const survivingDiskProjects = [];
   for (const proj of diskProjects) {
     const normLower = normalizeWinPath(proj.path).toLowerCase();
     const regEntry = registry.projects[proj.name] || { registeredIn: {} };
     const prevRegIn = regEntry.registeredIn || {};
 
-    // 只接受同一端对同一实体目录的连续可靠观测。空库熔断优先。
+    // 只接受同一端对同一实体目录的连续可靠观测。批量/空库熔断优先。
     let deletedByAgent = '';
     const st = fs.lstatSync(proj.path, { bigint: true });
     if (!st.isDirectory() || st.isSymbolicLink()) throw Error('项目目录已变化');
     const identity = [st.dev, st.ino, st.birthtimeNs].join('-');
+    if (regEntry.identity && regEntry.identity !== identity) throw Error('项目目录已替换，等待重新登记');
+    regEntry.identity = identity;
     const previous = regEntry.pending || {};
     const pending = {};
     const now = Date.now();
@@ -1218,9 +1537,14 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
       const snap = agentSnapshots[ad.key];
       if (!prevRegIn[ad.key] || !snap.reliable || snap.projectsByPath.has(normLower) ||
           cfg.projectDeletePolicy !== 'any-agent-archive') continue;
-      const count = Object.values(registry.projects).filter(v => v.registeredIn?.[ad.key]).length;
-      if (count >= 2 && !snap.totalRecords) continue;
+      if (agentCircuitOpen.has(ad.key)) continue;
+      if (!snap.totalRecords) continue;
       const last = previous[ad.key];
+      if (partialLoss.has(ad.key) || last?.review ||
+          (ad.key==='codex' && !cfg.codexSources.length && snap.sources.length<3)) {
+        pending[ad.key] = {since:last?.since || now,identity,review:true};
+        continue;
+      }
       if (last?.identity === identity && Number.isSafeInteger(last.since) && last.since <= now) {
         pending[ad.key] = last;
         if (now - last.since >= cfg.confirmSeconds * 1000) deletedByAgent = ad.key;
@@ -1232,18 +1556,16 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
     regEntry.pending = pending;
     registry.projects[proj.name] = regEntry;
 
-    if (deletedByAgent && cfg.projectDeletePolicy === 'any-agent-archive') {
+    if (deletedByAgent && validProject(cfg,proj.name) && cfg.projectDeletePolicy === 'any-agent-archive') {
+      if (fileIdentity(proj.path) !== identity) throw Error('复核时目录已替换，取消归档');
       const archRes = archiveEntireSharedProject(cfg, proj.name, proj.path, deletedByAgent);
       if (archRes) {
         archivedProjects.push(archRes);
-        // 同步从其余所有指定 Agent 侧栏移除该项目
-        for (const peer of activeAdapters) {
-          if (peer.key === deletedByAgent) continue;
-          if (peer.unregisterProject(cfg, proj.path)) {
-            unregisteredFromPeers.push({ project: proj.name, agent: peer.key });
-          }
-        }
-        delete registry.projects[proj.name];
+        regEntry.path = proj.path;
+        queueRemoval(cfg,registry,proj.name,activeAdapters,deletedByAgent);
+        const links = archivedLinks(cfg,true,path.basename(archRes.archivedTo));
+        retired.links.push(...links.links);
+        retired.errors.push(...links.errors);
         continue;
       }
     }
@@ -1251,20 +1573,15 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
     survivingDiskProjects.push(proj);
   }
 
-  // 同时清理用户直接在资源管理器里手动删掉的共享项目在其他客户端的残留条目
-  const survivingNames = new Set(survivingDiskProjects.map((p) => p.name));
-  for (const [trackedName, trackedInfo] of Object.entries(registry.projects)) {
-    if (!survivingNames.has(trackedName)) {
-      const oldPath = trackedInfo.path || path.join(cfg.projectRoot, trackedName);
-      if (!fs.existsSync(oldPath)) {
-        for (const ad of activeAdapters) {
-          if (ad.unregisterProject(cfg, oldPath)) {
-            unregisteredFromPeers.push({ project: trackedName, agent: ad.key });
-          }
-        }
-        delete registry.projects[trackedName];
-      }
-    }
+  // 资源管理器直接移除的项目和已归档项目共用重试流程。只根据合法顶层名称构造路径。
+  const survivingNames = new Set(survivingDiskProjects.map(p => p.name));
+  for (const [name,entry] of Object.entries(registry.projects)) {
+    if (survivingNames.has(name) || !validProject(cfg,name)) continue;
+    const target = path.join(cfg.projectRoot,name);
+    if ((entry.path && entry.path !== target) || fs.lstatSync(target,{throwIfNoEntry:false})) continue;
+    entry.path = target;
+    queueRemoval(cfg,registry,name,activeAdapters);
+    retryRemoval(cfg,registry,name,activeAdapters,unregisteredFromPeers);
   }
 
   // 3. 将所有存活的顶层共享项目双向注册到每一个已安装的指定 Agent 中！
@@ -1279,11 +1596,12 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
 
     for (const ad of activeAdapters) {
       const snap = agentSnapshots[ad.key];
+      if (!snap.reliable && (snap.corrupt || suspended.has(ad.key) || regEntry.offline?.[ad.key])) continue;
       if (snap.projectsByPath.has(normLower)) {
         const existing = snap.projectsByPath.get(normLower);
         regEntry.registeredIn[ad.key] = existing.id || true;
       } else {
-        if (regEntry.pending?.[ad.key] || (!snap.reliable && regEntry.registeredIn[ad.key])) continue;
+        if (regEntry.pending?.[ad.key]) continue;
         const newId = ad.registerProject(cfg, proj.name, proj.path);
         if (newId) {
           regEntry.registeredIn[ad.key] = newId;
@@ -1291,13 +1609,17 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
           logInfo(cfg, `已将共享项目 "${proj.name}" 自动注册至 ${ad.key} (${newId})`);
         }
       }
+      if (regEntry.registeredIn[ad.key] && regEntry.offline) {
+        delete regEntry.offline[ad.key];
+        if (!Object.keys(regEntry.offline).length) delete regEntry.offline;
+      }
     }
 
-    regEntry.updatedAt = new Date().toISOString();
+    if (JSON.stringify(regEntry)!==originalEntries.get(proj.name)) regEntry.updatedAt=new Date().toISOString();
     registry.projects[proj.name] = regEntry;
   }
 
-  writeJsonAtomic(cfg.registryFile, registry);
+  if (JSON.stringify(registry)!==beforeSync) writeJsonAtomic(cfg.registryFile,registry);
 
   return {
     version: SCRIPT_VERSION,
@@ -1307,6 +1629,8 @@ function syncSharedProjectsUnlocked(cfg, readOnlyStatus = false) {
     registeredActions,
     archivedProjects,
     unregisteredFromPeers,
+    removals: removalStatus(registry),
+    retired,
     purgedExpiredProjects,
   };
 }
@@ -1317,6 +1641,7 @@ function purgeExpiredDeletedArchivesWrapper(cfg) {
 
 function syncSharedProjects(options = {}) {
   const cfg = loadProjectSyncConfig();
+  cfg.codexSnapshot=options.codexSnapshot;
   if (options.statusOnly) return syncSharedProjectsUnlocked(cfg,true);
   return withFileLock(cfg.lockFile, () =>
     syncSharedProjectsUnlocked(cfg, Boolean(options.statusOnly))
@@ -1325,15 +1650,28 @@ function syncSharedProjects(options = {}) {
 
 function main() {
   const args = process.argv.slice(2);
-  if (args.includes('--version')) {
+  if (args.length === 1 && args[0] === '--version') {
     console.log(SCRIPT_VERSION);
     return;
   }
-  const hookMode = args.includes('--hook');
+  const hookMode = args.length === 1 && args[0] === '--hook';
   const statusOnly = args.includes('--status');
-  const cfg = loadProjectSyncConfig();
+  let cfg;
 
   try {
+    cfg = loadProjectSyncConfig();
+    if (args[0] === '--archive-project' || args[0] === '--retire-links') {
+      const archive = args[0] === '--archive-project';
+      const required = archive ? 2 : 1;
+      const apply = args.length === required + 1 && args[required] === '--apply';
+      if ((!apply && args.length !== required) || (archive && args[1]?.startsWith('--')))
+        throw Error('请核对项目名称和 --apply 参数');
+      const execute = () => archive ? archiveByName(cfg,args[1],apply) : archivedLinks(cfg,apply);
+      const result = apply ? withFileLock(cfg.lockFile, execute) : execute();
+      console.log(JSON.stringify(result,null,2));
+      if (result.errors?.length || result.retired?.errors.length) process.exitCode = 2;
+      return;
+    }
     if (args.includes('--restore-project')) {
       if (args[0] !== '--restore-project' || !(args.length === 2 || (args.length === 3 && args[2] === '--apply'))) throw Error('恢复参数错误');
       const name = args[args.indexOf('--restore-project') + 1];
@@ -1341,7 +1679,7 @@ function main() {
       console.log(JSON.stringify(result, null, 2));
       return;
     }
-    if (args.some(a => !['--status','--hook'].includes(a))) throw Error('未知参数，未执行项目同步');
+    if (args.length > 1 || args.some(a => !['--status','--hook'].includes(a))) throw Error('未知参数，未执行项目同步');
     const res = syncSharedProjects({ statusOnly });
     if (hookMode) {
       process.stdout.write('{}\n');
@@ -1349,7 +1687,7 @@ function main() {
       console.log(JSON.stringify(res, null, 2));
     }
   } catch (err) {
-    logErr(cfg, err);
+    if (cfg) logErr(cfg, err);
     if (hookMode) {
       process.stdout.write('{}\n');
     } else {

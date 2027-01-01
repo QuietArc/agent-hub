@@ -81,7 +81,41 @@ function projects() {
   write(client,{projects:{}});
   run();
   assert(json(client).projects[project]);
-  console.log('通过：四端注册、等待不回填、重新出现、损坏读取、空库熔断');
+  // 验证：客户端残留非共享目录（totalRecords > 0）但共享项目全空时仍触发熔断，不误归档也不删其他端
+  write(client,{projects:{[p('UnrelatedDir')]:{}}});
+  run();
+  assert.equal(run('--status').pending.length,0);
+  assert.equal(read(file),'test');
+  assert(json(client).projects[project]);
+  // 验证：该端仍保留至少 1 个共享项目时，一次缺失多数项目时只提示人工复核，不扩大删除
+  mkdir(p('Project/丙'));
+  run();
+  const threeState = json(client);
+  delete threeState.projects[project];
+  delete threeState.projects[p('Project/乙')];
+  write(client, threeState);
+  run();
+  assert.equal(run('--status').pending.length,2);
+  assert(run('--status').pending.every(x=>x.missingSince.claude.review));
+  write(client, { projects: { [project]: {}, [p('Project/乙')]: {}, [p('Project/丙')]: {} } });
+  run();
+  assert.equal(run('--status').pending.length,0);
+  // 验证：Antigravity gitFolder.folderUri 格式项目可被正常识别，不会误判缺失
+  const agyDir = p('home/.gemini/config/projects');
+  for (const fname of fs.readdirSync(agyDir)) {
+    const fp = path.join(agyDir, fname);
+    const obj = json(fp);
+    if (obj.name === '丙') {
+      obj.projectResources = { resources: [{ gitFolder: { folderUri: obj.projectResources.resources[0].folderUri } }] };
+      write(fp, obj);
+    }
+  }
+  run();
+  assert.equal(run('--status').pending.length, 0);
+  assert(run('--status').perAgent.antigravity.registeredSharedProjects.includes('丙'));
+  fs.rmdirSync(p('Project/丙'));
+  run();
+  console.log('通过：四端注册、等待不回填、重新出现、损坏读取、共享全空熔断、多项突降保护、Antigravity gitFolder 识别');
 
   removeEntry();
   run();
@@ -129,10 +163,13 @@ function projects() {
   write(file,'replacement');
   run();
   assert.equal(read(file),'replacement');
-  assert.equal(run('--status').pending.length,1);
+  assert.equal(run('--status').pending.length,0);
+  assert(json(client).projects[project]);
+  run();
+  assert.equal(read(file),'replacement');
   write(client,before);
   run();
-  console.log('通过：到期清理、未到期和坏档保护、同名目录替换重新复核');
+  console.log('通过：到期清理、未到期和坏档保护、同名目录替换作废旧复核');
 }
 
 function sessions() {
@@ -151,7 +188,7 @@ function sessions() {
   assert(read(ctx.mergeLog).includes('conflicts=['));
   assert(JSON.parse(cli('session',['--self-test'])).ok);
   const previousLog = fs.existsSync(ctx.errorLog) ? read(ctx.errorLog) : '';
-  const input = {cwd:project,session_id:'test-session',title:'隔离模拟会话',
+  const input = {cwd:project,session_id:'00000000-0000-4000-8000-000000000002',title:'隔离模拟会话',
     transcript_path:path.join(base,'fixtures/codex.jsonl')};
   const hook = () => assert.deepEqual(JSON.parse(cli('session',['--agent','codex'],JSON.stringify(input))),{});
   hook();

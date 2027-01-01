@@ -21,9 +21,10 @@ const deepseekHarnessAdapter = {
     if (!fs.existsSync(fp)) return { reliable: false, projectsByPath: map, totalRecords: 0 };
     try {
       const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      const wsTable = obj?.tables?.workspaces || {};
+      const wsTable = obj?.tables?.workspaces;
+      if (!wsTable || typeof wsTable!=='object' || Array.isArray(wsTable)) throw Error('工作区清单异常');
       for (const [id, info] of Object.entries(wsTable)) {
-        if (!info || !info.path) continue;
+        if (typeof info?.path!=='string' || !path.isAbsolute(info.path)) throw Error('工作区路径异常');
         const norm = normalizeWinPath(info.path);
         map.set(norm.toLowerCase(), {
           id,
@@ -33,7 +34,7 @@ const deepseekHarnessAdapter = {
       }
       return { reliable: true, projectsByPath: map, totalRecords: map.size };
     } catch (_) {
-      return { reliable: false, projectsByPath: map, totalRecords: 0 };
+      return { reliable: false, corrupt:true, projectsByPath: map, totalRecords: 0 };
     }
   },
   registerProject(cfg, projName, projPath) {

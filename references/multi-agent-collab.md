@@ -1,6 +1,6 @@
 # 模块四：多 Agent 共享项目协作（v3.0 目标架构与协作协议）
 
-> 状态：**v3.5**。由 `<HUB_ROOT>\Project\_tools\awo-config.json` 的 `enabledAgents` 指定统一管理的 Agent（当前为 `antigravity, codex, claude, deepseekharness`），已安装且启用的客户端参与项目注册，且在任一端删除项目经[二次复核](recovery.md)后按选项 A 移入 `_archive\deleted-projects\` 保留 7 天自动清理。
+> 状态：**v3.5**。由 `<HUB_ROOT>\Project\_tools\awo-config.json` 的 `enabledAgents` 指定统一管理的 Agent，已安装且启用的客户端参与项目注册，普通项目在一端移除后经[二次复核](recovery.md)移入 `_archive\deleted-projects\` 保留 7 天自动清理。
 
 目标：**有项目的放在 `<HUB_ROOT>\Project\<项目名>\`，所有 Agent 共用；没有项目的会话放在各自客户端命名的文件夹里。** 这样 Antigravity、Codex、Claude Code、WorkBuddy 等可以在同一个项目基础上接力修改，配合把项目做完。
 
@@ -48,7 +48,7 @@
 
 | 风险 | 保证机制 |
 | :--- | :--- |
-| A 端删除同步误删 B 端会话 | 镜像归档只处理 `元数据.json` 中 `agent` 等于自身的会话；`agent` 缺失的目录一律不动 |
+| A 端删除同步误删 B 端会话 | 只处理 `agentKey` 或 `agent` 明确指向本端的会话。归属冲突或缺失时保留原件 |
 | 多端同时写同一项目 | 统一引擎使用全局跨进程锁；`项目索引.json` 原子写入；`协作日志.md` 只追加 |
 | 会话重名覆盖 | 重名自动加后缀；按 `conversationId` 寻回 |
 | 映射表互相污染 | 每端独立 `session-map\<agentKey>.json` |
@@ -113,8 +113,8 @@
 - **各端侧栏常驻显示差异（实测边界）**：
   - **支持侧栏常驻列出全部已注册项目（含未开过会话的空项目）**：**DeepSeek Harness**、**Codex**（侧栏项目同步以这两端为准；Codex 更新后需重启刷新）。
   - **侧栏仅展示本端已有会话的项目/会话**：**Antigravity**（未在本端聊过的项目需通过新建/切换项目进入）、**Claude 桌面端（Code 模式）**（首次进新项目需手动选择本地文件夹，随后由 `Stop` Hook 自动归档进同一共享目录）。
-  - 四端底层项目注册表与磁盘共享目录始终保持一致，各端聊天侧栏仅显示本端自己的对话气泡，不互相导入聊天 UI 记录。
+  - 客户端空闲后由下一轮同步补做注册与移除。某端已登记的共享项目全部消失时保留磁盘项目，明确归档最后一个项目见[恢复细则](recovery.md)。各端聊天侧栏仅显示本端自己的对话气泡，不互相导入聊天 UI 记录。
 
 ## 交接变化检测
 
-在 Project 下的 _tools 目录运行 `node awo.cjs --changes "项目名"`。baseline 为空表示尚无基准。接手前检查新增、删除、修改及 Git HEAD 变化，核对进行中的分工。交接完成后运行 `node awo.cjs --capture "项目名"` 更新 handoff 目录内的摘要基准。手动基准独立保留。结束 Hook 会另存自动基准和最近一轮有效变化，见[自动维护](automation.md)。默认检查项目内公共文件，跳过会话、联接、协作文档、环境文件和常见构建缓存。额外源码可在 related-sources.json 按项目登记。
+在 Project 下的 _tools 目录运行 `node awo.cjs --changes "项目名"`。baseline 为空表示尚无基准。接手前检查新增、删除、修改及 Git HEAD 变化，核对进行中的分工。交接完成后运行 `node awo.cjs --capture "项目名"` 更新 handoff 目录内的摘要基准。手动基准独立保留。仅在执行完整维护或显式开启后台维护后另存自动基准和最近一轮有效变化，见[维护开关](automation.md)。默认检查项目内公共文件，跳过会话、联接、协作文档、环境文件和常见构建缓存。额外源码可在 related-sources.json 按项目登记。

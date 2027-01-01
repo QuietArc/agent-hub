@@ -94,6 +94,28 @@ function writeJsonAtomic(filePath, data, options = {}) {
   throw lastErr;
 }
 
+// 已存在的配置损坏时必须停用自动写入，避免回退到默认全端名单。
+function readAgentConfig(files) {
+  for (const file of files) {
+    if (!fs.existsSync(file)) continue;
+    try {
+      const cfg = JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+      if (cfg && typeof cfg==='object' && !Array.isArray(cfg) &&
+          (!Object.hasOwn(cfg,'enabledAgents') || (Array.isArray(cfg.enabledAgents) &&
+            cfg.enabledAgents.every(k=>typeof k==='string' && k.trim())))) return cfg;
+    } catch (_) {}
+    return {enabledAgents:[],invalidConfig:true};
+  }
+  return {};
+}
+
+// 仅使用实体的身份。改名不变，同路径换目录后失效。
+function fileIdentity(file) {
+  const st = fs.lstatSync(file,{bigint:true,throwIfNoEntry:false});
+  if (!st || st.isSymbolicLink() || (!st.isDirectory() && !st.isFile())) return '';
+  return [st.dev,st.ino,st.birthtimeNs].join('-');
+}
+
 function normalizeWinPath(p) {
   if (!p || typeof p !== 'string') return '';
   return path.resolve(p.replace(/^\\\\\?\\/, '')).replace(/[\\/]+$/, '');
@@ -113,7 +135,7 @@ function normalizeAgentKeyAlias(k) {
 
 // 同步任务可能阻塞事件循环，活进程持锁不依赖计时器续期。
 function withFileLock(lockPath, fn, ctx = {}) {
-  const {lockMaxWaitMs = 1800, lockRetryIntervalMs = 60, lockStaleMs = 10000, jitter = 25} = ctx;
+  const {lockMaxWaitMs = 6000, lockRetryIntervalMs = 60, lockStaleMs = 10000, jitter = 25} = ctx;
   ensureDir(path.dirname(lockPath));
   const deadline = Date.now() + lockMaxWaitMs;
   const token = require('node:crypto').randomUUID();
@@ -158,8 +180,18 @@ function withFileLock(lockPath, fn, ctx = {}) {
       if (inspect()?.token === token) fs.unlinkSync(lockPath);
     }
   } while (Date.now() <= deadline);
-  throw Error('获取文件锁超时 ' + lockPath);
+  const err = Error('获取文件锁超时 ' + lockPath);
+  err.code = 'LOCK_TIMEOUT';
+  throw err;
 }
 
-module.exports = { ensureDir, isSymlinkOrJunction, readJsonSafe, sleepSync, writeJsonAtomic,
+function retentionDays(config) {
+  const raw=process.env.AWO_DELETED_RETENTION_DAYS ?? config.deletedRetentionDays ?? 7;
+  const n=Number(raw);
+  if (!['number','string'].includes(typeof raw) || !Number.isFinite(n) || n<=0 ||
+      !Number.isFinite(new Date(Date.now()+n*86400000).getTime())) throw Error('归档保留期无效，停止写入');
+  return n;
+}
+
+module.exports = { readAgentConfig, retentionDays, fileIdentity, ensureDir, isSymlinkOrJunction, readJsonSafe, sleepSync, writeJsonAtomic,
   withFileLock, normalizeWinPath, samePath, isDesktopProcessRunning, normalizeAgentKeyAlias };

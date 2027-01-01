@@ -58,6 +58,39 @@ function allowed(t,p) {
   if (configPaths(t).includes(p)) return !stat(p)?.isSymbolicLink();
   return [t.skillsDir,t.pluginsDir,...t.legacySkillDirs].includes(path.dirname(p)) && safe(path.basename(p));
 }
+// 比较联接本身记录的完整目标，不跟随联接，也不按路径子串推断归属。
+function exactLink(p,expected) {
+  if (!stat(p)?.isSymbolicLink()) return false;
+  const target = path.resolve(path.dirname(p),fs.readlinkSync(p));
+  const key = x => process.platform==='win32' ? path.toNamespacedPath(path.resolve(x)).toLowerCase() : path.resolve(x);
+  return key(target) === key(expected);
+}
+const fingerprint=f=>crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+function conflict(message) {
+  const err=Error(message);
+  err.review=message;
+  throw err;
+}
+// 旧标记不含摘要时，只接纳内容仍和公共原件相同的普通文件。
+function verifyShell(p,src,marker) {
+  const mark=path.join(p,marker);
+  if (!stat(mark)?.isFile()) conflict('插件托管标记异常');
+  const meta=JSON.parse(fs.readFileSync(mark,'utf8'));
+  if (meta.managedBy!=='sync-plugins.cjs' || meta.source!==src) conflict('插件来源不匹配');
+  const safeSource=stat(src)?.isDirectory();
+  for (const child of fs.readdirSync(p)) {
+    if (child===marker) continue;
+    const f=path.join(p,child),source=path.join(src,child),st=stat(f);
+    if (st?.isSymbolicLink() && exactLink(f,source)) continue;
+    if (st?.isFile()) {
+      const actual=fingerprint(f);
+      if (Object.hasOwn(meta.files||{},child) && meta.files[child]===actual) continue;
+      if (!meta.files && safeSource && !child.startsWith('.') && stat(source)?.isFile() &&
+          actual===fingerprint(source)) continue;
+    }
+    conflict('保留本机插件内容 '+path.basename(p)+'/'+child);
+  }
+}
 function plan(t,prev,sel,clean,restoreBackup,uninstall,roots,marker,updateMcp,adopt) {
   const paths=new Set();
   for(const [idx,kind] of ['skills','plugins'].entries()){
@@ -69,15 +102,20 @@ function plan(t,prev,sel,clean,restoreBackup,uninstall,roots,marker,updateMcp,ad
     checkParent(path.join(dir,'entry'));
     if (stat(dir)?.isSymbolicLink()) throw Error('目标根为联接');
     const set=new Set([...(prev[kind]||[]),...names]);
-    if(fs.existsSync(dir)) for(const n of fs.readdirSync(dir)) {
-      const p=path.join(dir,n);
-      if(stat(p)?.isSymbolicLink() && fs.readlinkSync(p).toLowerCase().includes(source.toLowerCase())) set.add(n);
-      if(kind==='plugins' && stat(p)?.isDirectory() && stat(path.join(p,marker))) set.add(n);
-    }
     for(const n of set) {
       if(!safe(n)) throw Error('托管名称异常');
       const p=path.join(dir,n);
-      if(kind==='skills' && t.skillsManifestFile && !stat(p)?.isSymbolicLink()) continue;
+      const src = path.join(source,n);
+      if (stat(p)?.isSymbolicLink() && !exactLink(p,src)) throw Error('同名联接指向专有目录');
+      if (kind==='plugins' && t.skillsManifestFile && stat(p)?.isDirectory()) {
+        const mark=path.join(p,marker);
+        if (stat(mark)?.isSymbolicLink()) throw Error('托管标记异常');
+        if (stat(mark)?.isFile()) verifyShell(p,src,marker);
+      }
+      if(kind==='skills' && t.skillsManifestFile && !stat(p)?.isSymbolicLink()) {
+        if (!uninstall && names.includes(n) && stat(p)) conflict('保留本机同名 Skill '+n);
+        continue;
+      }
       if(stat(p) && !stat(p).isSymbolicLink() && !adopt &&
         !(kind==='plugins' && t.skillsManifestFile && stat(path.join(p,marker))?.isFile() &&
           JSON.parse(fs.readFileSync(path.join(p,marker),'utf8')).managedBy==='sync-plugins.cjs'))
@@ -148,5 +186,5 @@ function rollback(home,id,targets,state,apply,commit) {
   }
   return result;
 }
-module.exports={plan,begin,history,rollback};
+module.exports={plan,begin,history,rollback,exactLink,verifyShell,fingerprint};
 

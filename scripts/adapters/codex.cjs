@@ -9,70 +9,101 @@ const { isDesktopProcessRunning, normalizeWinPath, samePath, writeJsonAtomic } =
  * 2. Codex 适配器：state_5.sqlite + .codex-global-state.json + .codex-global-state.sqlite
  */
 
+function dropRoots(projects, target, removedIds) {
+  let changed = false;
+  for (const [id,info] of Object.entries(projects)) {
+    if (!Array.isArray(info?.rootPaths)) continue;
+    const keep = info.rootPaths.filter(p => !samePath(p,target));
+    if (keep.length === info.rootPaths.length) continue;
+    if (keep.length) info.rootPaths = keep;
+    else {
+      delete projects[id];
+      if (removedIds) removedIds.add(id);
+    }
+    changed = true;
+  }
+  return changed;
+}
+
 const codexAdapter = {
   key: 'codex',
   isInstalled(cfg) {
     const codexHome = process.env.CODEX_HOME || path.join(cfg.home, '.codex');
     return fs.existsSync(codexHome);
   },
-  readProjects(cfg) {
-    const codexHome = process.env.CODEX_HOME || path.join(cfg.home, '.codex');
-    const gsJsonPath = path.join(codexHome, '.codex-global-state.json');
-    const state5Path = path.join(codexHome, 'state_5.sqlite');
-    const map = new Map();
-
-    // 优先只读读取 .codex-global-state.json（与桌面侧栏 UI 直接对应，且零锁冲突）
-    let readOk = false, partial = false;
-    if (fs.existsSync(gsJsonPath)) {
-      try {
-        const gs = JSON.parse(fs.readFileSync(gsJsonPath, 'utf8'));
-        const lp = gs['local-projects'] || {};
-        readOk = true;
-        for (const [id, info] of Object.entries(lp)) {
-          const rp = Array.isArray(info?.rootPaths) ? info.rootPaths[0] : '';
-          if (rp) {
-            const norm = normalizeWinPath(rp);
-            map.set(norm.toLowerCase(), { id, name: info.name || path.basename(norm), path: norm });
-          }
-        }
-      } catch (_) { partial = true; }
+  readProjects(cfg, verifyRemoval = false) {
+    const home = process.env.CODEX_HOME || path.join(cfg.home,'.codex');
+    const map = new Map(), bySource = {}, sourceMaps = {}, sources = [];
+    const files = {json:'.codex-global-state.json',main:'state_5.sqlite',sidebar:'.codex-global-state.sqlite'};
+    let corrupt = false;
+    let legacyJsonMigrated = false;
+    function add(key,id,root,name) {
+      if (typeof root !== 'string' || !path.isAbsolute(root)) throw Error('项目路径异常');
+      const norm=normalizeWinPath(root), index=norm.toLowerCase();
+      bySource[key].add(index);
+      if (!sourceMaps[key].has(index)) sourceMaps[key].set(index,{id,name:name||path.basename(norm),path:norm});
     }
-
-    if (fs.existsSync(state5Path)) {
-      try {
-        const { DatabaseSync } = require('node:sqlite');
-        const tmp = path.join(os.tmpdir(), `awo-cdx-proj-${process.pid}-${Date.now()}.sqlite`);
-        fs.copyFileSync(state5Path, tmp);
-        for (const ext of ['-wal', '-shm']) {
-          if (fs.existsSync(state5Path + ext)) fs.copyFileSync(state5Path + ext, tmp + ext);
-        }
-        const db = new DatabaseSync(tmp, { readOnly: true });
-        try {
-          const rows = db
-            .prepare(
-              'SELECT p.id, p.name, r.path FROM projects p JOIN project_roots r ON p.id = r.project_id'
-            )
-            .all();
-          readOk = true;
-          for (const r of rows) {
-            if (!r.path) continue;
-            const norm = normalizeWinPath(r.path);
-            if (!map.has(norm.toLowerCase())) {
-              map.set(norm.toLowerCase(), { id: r.id, name: r.name, path: norm });
-            }
-          }
-        } finally {
-          db.close();
-          for (const ext of ['', '-wal', '-shm']) {
-            try {
-              if (fs.existsSync(tmp + ext)) fs.unlinkSync(tmp + ext);
-            } catch (_) {}
-          }
-        }
-      } catch (_) { partial = true; }
+    function roots(key,list) {
+      if (!list || typeof list!=='object' || Array.isArray(list)) throw Error('项目清单形态异常');
+      for (const [id,info] of Object.entries(list)) {
+        if (!Array.isArray(info?.rootPaths) || !info.rootPaths.length) throw Error('项目根目录列表异常');
+        for (const root of info.rootPaths) add(key,id,root,info.name);
+      }
     }
-
-    return { reliable: readOk && !partial, projectsByPath: map, totalRecords: map.size };
+    function query(key,db) {
+      if (key==='main') {
+        for(const r of db.prepare('SELECT p.id, p.name, r.path FROM projects p JOIN project_roots r ON p.id=r.project_id').all())
+          add(key,r.id,r.path,r.name);
+      } else {
+        const rows=db.prepare("SELECT value FROM settings WHERE key='local-projects'").all();
+        if (!rows.length) throw Error('侧栏尚未就绪');
+        for (const row of rows) roots(key,JSON.parse(row.value));
+      }
+    }
+    for (const [key,leaf] of Object.entries(files)) {
+      const file=path.join(home,leaf);
+      if (!fs.existsSync(file)) continue;
+      sources.push(key);
+      if (key==='sidebar' && !verifyRemoval) continue;
+      bySource[key]=new Set();
+      sourceMaps[key]=new Map();
+      try {
+        if (!fs.lstatSync(file).isFile()) throw Error('清单文件类型异常');
+        if (key==='json') {
+          const obj=JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
+          if (Array.isArray(obj?.['electron-completed-local-data-migration-ids']) &&
+              obj['electron-completed-local-data-migration-ids'].some(x=>typeof x==='string' && x.includes('local-projects'))) {
+            legacyJsonMigrated = true;
+          }
+          if (!Object.hasOwn(obj,'local-projects') && !cfg.codexSources?.includes('json')) continue;
+          roots(key,obj['local-projects']);
+        } else if (key==='main' && !verifyRemoval && cfg.codexSnapshot?.file===file) {
+          query(key,cfg.codexSnapshot.db);
+        } else {
+          const tmp=path.join(os.tmpdir(),'awo-codex-'+crypto.randomUUID()+'.sqlite');
+          try {
+            for (const ext of ['','-wal','-shm']) if (!ext || fs.existsSync(file+ext))
+              fs.copyFileSync(file+ext,tmp+ext,fs.constants.COPYFILE_EXCL);
+            const db=new (require('node:sqlite').DatabaseSync)(tmp,{readOnly:true});
+            try {query(key,db);} finally {db.close();}
+          } finally {
+            for(const ext of ['','-wal','-shm']) try {fs.unlinkSync(tmp+ext);} catch (_) {}
+          }
+        }
+      } catch (_) {corrupt=true;}
+    }
+    const absent=(cfg.codexSources||[]).filter(k=>!sources.includes(k));
+    if (absent.length) corrupt=true;
+    // 新版 Codex 完成 local-projects 迁移后仅写双 SQLite，不再持续更新旧 JSON；双 SQLite 均存在时以 SQLite 为权威源。
+    const useSqliteOnly = legacyJsonMigrated && sources.includes('main') && sources.includes('sidebar');
+    const activeSources = useSqliteOnly ? Object.keys(sourceMaps).filter(k=>k!=='json') : Object.keys(sourceMaps);
+    for (const key of activeSources) {
+      for (const [index,entry] of sourceMaps[key].entries()) {
+        if (!map.has(index)) map.set(index,entry);
+      }
+    }
+    return {reliable:!corrupt && activeSources.length>0,corrupt,projectsByPath:map,
+      totalRecords:map.size,sources,activeSources,legacyJsonMigrated:useSqliteOnly,bySource,absent};
   },
   registerProject(cfg, projName, projPath) {
     const codexHome = process.env.CODEX_HOME || path.join(cfg.home, '.codex');
@@ -119,7 +150,7 @@ const codexAdapter = {
       const gs = JSON.parse(fs.readFileSync(gsJsonPath, 'utf8'));
       gs['local-projects'] = gs['local-projects'] || {};
       const found = Object.values(gs['local-projects']).find(
-        (p) => Array.isArray(p?.rootPaths) && samePath(p.rootPaths[0], normPath)
+        (p) => Array.isArray(p?.rootPaths) && p.rootPaths.some(r=>samePath(r,normPath))
       );
       if (found) {
         actualUiId = found.id;
@@ -148,7 +179,7 @@ const codexAdapter = {
         if (lpRow) {
           const lpObj = JSON.parse(lpRow.value || '{}');
           const existsInDb = Object.values(lpObj).some(
-            (p) => Array.isArray(p?.rootPaths) && samePath(p.rootPaths[0], normPath)
+            (p) => Array.isArray(p?.rootPaths) && p.rootPaths.some(r=>samePath(r,normPath))
           );
           if (!existsInDb) {
             lpObj[actualUiId] = {
@@ -214,15 +245,17 @@ const codexAdapter = {
       const { DatabaseSync } = require('node:sqlite');
       const db = new DatabaseSync(state5Path);
       try {
-        const hits = db
-          .prepare('SELECT project_id, path FROM project_roots')
-          .all()
-          .filter((r) => samePath(r.path, normPath));
-        for (const h of hits) {
-          db.prepare('DELETE FROM project_roots WHERE project_id = ?').run(h.project_id);
-          db.prepare('DELETE FROM projects WHERE id = ?').run(h.project_id);
-          removed = true;
-        }
+        db.exec('BEGIN IMMEDIATE');
+        try {
+          const hits = db.prepare('SELECT project_id,path FROM project_roots').all()
+            .filter(r => samePath(r.path,normPath));
+          for (const hit of hits) {
+            db.prepare('DELETE FROM project_roots WHERE project_id = ? AND path = ?').run(hit.project_id,hit.path);
+            db.prepare('DELETE FROM projects WHERE id = ? AND NOT EXISTS (SELECT 1 FROM project_roots WHERE project_id = ?)').run(hit.project_id,hit.project_id);
+            removed = true;
+          }
+          db.exec('COMMIT');
+        } catch (e) { db.exec('ROLLBACK'); throw e; }
       } finally {
         db.close();
       }
@@ -232,14 +265,10 @@ const codexAdapter = {
     if (fs.existsSync(gsJsonPath)) {
       const gs = JSON.parse(fs.readFileSync(gsJsonPath, 'utf8'));
       const lp = gs['local-projects'] || {};
-      for (const [id, info] of Object.entries(lp)) {
-        if (Array.isArray(info?.rootPaths) && samePath(info.rootPaths[0], normPath)) {
-          delete lp[id];
-          removedUiIds.add(id);
-          removed = true;
-        }
+      if (dropRoots(lp,normPath)) {
+        writeJsonAtomic(gsJsonPath,gs,{skipBackup:true});
+        removed = true;
       }
-      if (removedUiIds.size > 0) writeJsonAtomic(gsJsonPath, gs, { skipBackup: true });
     }
 
     const gsDbPath = path.join(codexHome, '.codex-global-state.sqlite');
@@ -252,16 +281,8 @@ const codexAdapter = {
           .get();
         if (lpRow) {
           const lpObj = JSON.parse(lpRow.value || '{}');
-          let dirty = false;
-          for (const [id, info] of Object.entries(lpObj)) {
-            if (Array.isArray(info?.rootPaths) && samePath(info.rootPaths[0], normPath)) {
-              delete lpObj[id];
-              removedUiIds.add(id);
-              dirty = true;
-              removed = true;
-            }
-          }
-          if (dirty) {
+          if (dropRoots(lpObj,normPath,removedUiIds)) {
+            removed = true;
             db.prepare("UPDATE settings SET value = ? WHERE scope = ? AND key = 'local-projects'").run(
               JSON.stringify(lpObj),
               lpRow.scope

@@ -20,11 +20,17 @@ function fromAntigravityFolderUri(uri) {
   if (typeof uri !== 'string' || !uri.startsWith('file:///')) return '';
   try {
     let p = decodeURIComponent(uri.slice('file:///'.length));
-    if (/^[a-zA-Z]:/.test(p)) p = p.replace(/\//g, '\\');
+    if (!/^[a-zA-Z]:[\\/]/.test(p)) return '';
+    p = p.replace(/\//g, '\\');
     return normalizeWinPath(p);
   } catch (_) {
     return '';
   }
+}
+
+function extractAntigravityResourceUri(r) {
+  if (!r || typeof r !== 'object') return '';
+  return r.folderUri || r.gitFolder?.folderUri || r.localFolder?.folderUri || '';
 }
 
 /**
@@ -47,14 +53,16 @@ const antigravityAdapter = {
       const fp = path.join(dir, f);
       try {
         const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
-        if (obj && obj.sidecar) continue; // 跳过 系统 sidecar
+        if (obj && obj.sidecar) continue; // 跳过系统 sidecar 虚拟项目
         totalRecords++;
         const resArr =
           obj && obj.projectResources && Array.isArray(obj.projectResources.resources)
             ? obj.projectResources.resources
             : [];
+        if (!resArr.length) reliable=false;
         for (const r of resArr) {
-          const p = fromAntigravityFolderUri(r && r.folderUri);
+          const p = fromAntigravityFolderUri(extractAntigravityResourceUri(r));
+          if (!p) reliable=false;
           if (p) {
             map.set(p.toLowerCase(), {
               id: obj.id || path.basename(f, '.json'),
@@ -67,7 +75,7 @@ const antigravityAdapter = {
         }
       } catch (_) { reliable = false; }
     }
-    return { reliable, projectsByPath: map, totalRecords };
+    return { reliable, corrupt:!reliable, projectsByPath: map, totalRecords };
   },
   registerProject(cfg, projName, projPath) {
     const dir = path.join(cfg.home, '.gemini', 'config', 'projects');
@@ -75,7 +83,7 @@ const antigravityAdapter = {
     const targetUri = toAntigravityFolderUri(projPath);
     const legacyAgyPath = path.join(cfg.projectRoot, 'Antigravity', projName);
 
-    // 若存在指向旧路径 Project/Antigravity/<projName> 的同名项目文件，直接就地修复 folderUri（保留原有 project_id 与会话关联！）
+    // 仅迁移确实指向该项目的旧联接，保留普通散聊入口。
     for (const f of fs.readdirSync(dir)) {
       if (!f.endsWith('.json')) continue;
       const fp = path.join(dir, f);
@@ -83,8 +91,13 @@ const antigravityAdapter = {
         const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
         if (obj && obj.sidecar) continue;
         const resArr = obj?.projectResources?.resources || [];
-        const firstPath = resArr[0] ? fromAntigravityFolderUri(resArr[0].folderUri) : '';
-        if (samePath(firstPath, projPath) || samePath(firstPath, legacyAgyPath)) {
+        if (resArr.length !== 1) continue;
+        const firstPath = resArr[0] ? fromAntigravityFolderUri(extractAntigravityResourceUri(resArr[0])) : '';
+        const legacy = samePath(firstPath,legacyAgyPath) &&
+          fs.lstatSync(path.dirname(legacyAgyPath),{throwIfNoEntry:false})?.isDirectory() &&
+          fs.lstatSync(legacyAgyPath,{throwIfNoEntry:false})?.isSymbolicLink() &&
+          samePath(path.resolve(path.dirname(legacyAgyPath),fs.readlinkSync(legacyAgyPath)),projPath);
+        if (samePath(firstPath,projPath) || legacy) {
           obj.name = projName;
           obj.projectResources = { resources: [{ folderUri: targetUri }] };
           writeJsonAtomic(fp, obj, { skipBackup: true });
@@ -118,10 +131,16 @@ const antigravityAdapter = {
         const obj = JSON.parse(fs.readFileSync(fp, 'utf8'));
         if (obj && obj.sidecar) continue;
         const resArr = obj?.projectResources?.resources || [];
-        if (resArr.some((r) => samePath(fromAntigravityFolderUri(r?.folderUri), projPath))) {
+        if (!Array.isArray(resArr)) continue;
+        const keep = resArr.filter(r => !samePath(fromAntigravityFolderUri(extractAntigravityResourceUri(r)),projPath));
+        if (keep.length === resArr.length) continue;
+        if (keep.length) {
+          obj.projectResources.resources = keep;
+          writeJsonAtomic(fp,obj,{skipBackup:true});
+        } else {
           fs.unlinkSync(fp);
-          removed = true;
         }
+        removed = true;
       } catch (_) {}
     }
     return removed;

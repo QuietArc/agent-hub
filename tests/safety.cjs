@@ -52,7 +52,16 @@ function bin() {
   write(dir+'/output/item','ok');
   write('P/_tools/session-map/antigravity.json',{demo:f(dir)});
   fs.mkdirSync(path.join(ctx.sourceSessionsRoot,'live'),{recursive:true});
-  ss.pruneClientDeletedSessions('',ctx);
+  fs.mkdirSync(path.join(ctx.sourceSessionsRoot,'demo'),{recursive:true});
+  assert.equal(ss.pruneClientDeletedSessions('',ctx).archivedDeleted.length,0);
+  fs.renameSync(path.join(ctx.sourceSessionsRoot,'demo'),f('outside'));
+  assert.equal(ss.pruneClientDeletedSessions('',ctx).pending,1);
+  assert(exists(dir));
+  const checks='P/_tools/session-checks/antigravity.json';
+  const state=json(checks);
+  state.checks.demo.since-=61000;
+  write(checks,state);
+  assert.equal(ss.pruneClientDeletedSessions('',ctx).archivedDeleted.length,1);
   const bad='P/_archive/deleted/antigravity/bad';
   write(bad+'/.deleted-meta.json','{');
   fs.utimesSync(f(bad),1,1);
@@ -117,6 +126,18 @@ function plugins() {
   write(registry,{mcpServers:{demo:{command:'one'}}});
   sync('claude');
   assert(json('B/_tools/managed-state.json').claude.mcpDigest);
+  write(registry,{mcpServers:{demo:{command:'two'}}});
+  for (const k of ['claude','codex','deepseekharness']) sync(k);
+  // 验证 DeepSeek Harness 客户端 YAML 自动折行与数组多行排版不会误报 local-change
+  write(registry,{mcpServers:{demo:{command:'C:\\Demo\\long path\\demo.exe',args:['C:\\Users\\Example\\scripts\\run.mjs','--stdio']}}});
+  sync('deepseekharness');
+  const dshFile = 'H/.dsh/profiles/desktop/cordis.patch.yml';
+  const wrappedDsh = read(dshFile)
+    .replace('command: "C:\\\\Demo\\\\long path\\\\demo.exe"', 'command: "C:\\\\Demo\\\\long\n          path\\\\demo.exe"')
+    .replace('args: ["C:\\\\Users\\\\Example\\\\scripts\\\\run.mjs", "--stdio"]', 'args:\n          [\n            "C:\\\\Users\\\\Example\\\\scripts\\\\\\\n              run.mjs",\n            "--stdio"\n          ]')
+    .replace('# <<< MANAGED BY sync-plugins.cjs <<<', '\n# <<< MANAGED BY sync-plugins.cjs <<<');
+  write(dshFile, wrappedDsh);
+  assert.equal(sync('deepseekharness').deepseekharness.mcp.unchanged, true);
   write(registry,{mcpServers:{demo:{command:'two'}}});
   for (const k of ['claude','codex','deepseekharness']) sync(k);
   for (const [k,file] of [['claude',dest],['codex','H/.codex/config.toml'],['deepseekharness','H/.dsh/profiles/desktop/cordis.patch.yml']]) {

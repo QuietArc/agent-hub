@@ -1,12 +1,13 @@
 {
   "_comment": "agent-hub v3.5 全局配置：通过 enabledAgents 指定参与统一项目、跨端识别、7天删除归档与插件管理的 Agent 名单",
-  "version": "3.5.0",
+  "version": "3.5.5",
   "enabledAgents": [
     "antigravity",
     "codex",
     "claude",
     "deepseekharness"
   ],
+  "backgroundMaintenance": false,
   "projectDeletePolicy": "any-agent-archive",
   "projectDeleteConfirmSeconds": 60,
   "deletedRetentionDays": 7,

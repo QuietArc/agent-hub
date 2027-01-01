@@ -75,6 +75,12 @@ node "<HUB_ROOT>\Plugin\_tools\sync-plugins.cjs" --doctor
 - **SessionStart 自动触发**：在支持 `SessionStart` Hook 的 Agent 中注册 `--target <agent> --hook`（超时 15 秒，异常写 `sync-error.log`，stdout 返回 `{}`）。
 - **识别闭环核验**：同步后确认新会话或 `/skills reload` 可搜到公共 Skill（含 `disable-model-invocation: true` 的 Skill 仅支持 `/` 手动调用，属预期行为）。
 
+### 停用与专有资产保护
+
+- 旧启动脚本也受 `enabledAgents` 限制。空数组表示不自动分发到任何端。手工明确指定目标仍可用于维护。
+- 预览的 `linkConflicts` 表示同名联接指向其他来源，`blocked` 表示该端暂停写入。检查联接的完整目标路径。保留专有联接及专有源文件，卸载也只移除已托管且来源一致的入口。
+- 成功卸载后该端的公共资产分发标为 `paused`。旧启动脚本、`enabled` 和 `all` 分组都不能自动装回。确认需要重新接入时，先点名单端预览，再运行 `node sync-plugins.cjs --target <agent>`。恢复自动分发还需确保此端在启用名单中。
+
 ### 2. 一键卸载与回滚流程（`--uninstall`）
 当需要撤除某个 Agent 的公共仓库托管接入时：
 1. **自动移除托管资产（保留全部专有项）**：
@@ -96,8 +102,12 @@ node "<HUB_ROOT>\Plugin\_tools\sync-plugins.cjs" --doctor
 
 ## 可选分发与 MCP 冲突
 
-Plugin 下的 _tools/distribution.json 按端列出需要排除的名称。例如 `{"codex":{"skills":["foo"],"plugins":[],"mcp":["bar"]}}`。不创建此文件时维持现有范围。修改后先用 --dry-run 核对 remove 与冲突，再对指定端同步。Antigravity 使用 Skill 排除时会引用 filtered-skills 下按内容生成的副本，旧快照保留，默认直接使用公共目录。
+Plugin 下的 _tools/distribution.json 按端列出需要排除的名称。例如 `{"codex":{"skills":["foo"],"plugins":[],"mcp":["bar"]}}`。不创建此文件时维持现有范围。修改后先用 --dry-run 核对 remove 与冲突，再对指定端同步。Antigravity 使用 Skill 排除时会引用 filtered-skills 下按内容生成的副本（通过快速元数据指纹 + `SKILL.md` 内容哈希加速 Hook 检查），自动保留当前视图及最近 3 条可回滚批次引用的快照并回收更早废弃视图；`--rollback --apply` 若遇历史视图缺失会按原清单自动重建，`--doctor` 同步校验挂载视图实体目录与 `SKILL.md` 可读性。默认无排除时直接使用公共目录。
 
 预览比较公共配置渲染结果、客户端托管内容和 managed-state.json 中的上次摘要。JSON 按托管键比较，TOML 和 YAML 按托管块比较。首次升级已有托管内容与公共值一致时，下次正常同步自动记录摘要。local-change 表示本地改动，both-changed 表示两边都改过，unverified 表示缺少可靠基准，unmanaged-collision 表示与未托管配置重名。冲突会在该端开始写入前阻止整批操作。先备份，检查环境变量与双方差异，人工合并至一致或消除重名，再预览和同步。避免把密钥写入日志。
 
 按端预检、回滚、版本和资产清单见[自动维护](automation.md)。
+
+## 本地冲突保护
+
+预览用 `--target enabled --dry-run`。遇到未知参数会停止。反重力公共插件按托管标记中的文件摘要确认上次分发内容。旧标记仅在本地和公共库内容相同时建立基准。额外的本地文件、修改过的文件或专有联接会阻止该端同步及卸载，检查预览的 `review` 提示，保留现场。反重力本地同名 Skill、Codex 托管段外同名 MCP 同样保留。解决冲突前，其他端可单独同步。

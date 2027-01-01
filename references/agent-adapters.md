@@ -72,6 +72,11 @@
             "type": "command",
             "command": "node \"<HUB_ROOT>\\Plugin\\_tools\\sync-plugins.cjs\" --target claude --hook",
             "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "node \"<HUB_ROOT>\\Project\\_tools\\sync-session.cjs\" --agent claude --prune-deleted --hook",
+            "timeout": 15
           }
         ]
       }
